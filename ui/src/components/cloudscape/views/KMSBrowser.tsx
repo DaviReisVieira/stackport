@@ -230,11 +230,17 @@ function KeyDetailModal({ id, onClose }: { id: string, onClose: () => void }) {
               id: 'details',
               label: 'Details',
               content: kvGrid([
+                ['Key ID', data.keyId],
+                ['ARN', data.arn],
                 ['Status', data.status],
+                ['Key spec', data.keySpec],
+                ['Key usage', data.keyUsage],
+                ['Key manager', data.keyManager],
+                ['Creation date', data.creationDate ? formatDate(data.creationDate) : undefined],
                 ['Expires at', data.expiresAt],
                 ['Description', data.description],
                 ['Origin', data.origin],
-                ['Key Rotation Enabled', `${data.rotationStatus.keyRotationEnabled}`],
+                ['Key Rotation Enabled', typeof data.rotationStatus?.keyRotationEnabled === 'boolean' ? String(data.rotationStatus.keyRotationEnabled) : undefined],
                 ['Rotation Period in Days', data.rotationStatus?.rotationPeriodInDays],
                 ['Next Rotation Date', data.rotationStatus?.nextRotationDate],
                 ['On Demand Rotation Start Date', data.rotationStatus?.onDemandRotationStartDate]
@@ -313,6 +319,11 @@ export function CloudscapeKMSBrowser() {
               event.preventDefault()
               setSearchParams({ id: item.keyID })
             }}>{item.keyID}</Link>
+          },
+          {
+            id: 'alias',
+            header: 'Alias',
+            cell: item => item.aliases && item.aliases.length > 0 ? item.aliases.join(', ') : '—'
           },
           {
             id: 'arn',

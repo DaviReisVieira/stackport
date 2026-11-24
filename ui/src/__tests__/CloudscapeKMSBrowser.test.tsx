@@ -42,8 +42,22 @@ const DATE = new Date(2024, 1, 1, 0, 0, 0, 0).toLocaleString();
 
 const tags = [{ TagKey: 'key', TagValue: 'value' }]
 
-const key = { keyID: 'KID1', keyArn: 'arn:aws:kms::0:key/KID1', creationDate: DATE, keyUsage: 'ENCRYPT_DECRYPT', keySpec: 'SYMMETRIC_DEFAULT', status: 'Enabled' }
-const keyDetail = { status: 'Enabled', origin: 'AWS_KMS', description: null, tags: tags, expiresAt: DATE, rotationStatus: {keyRotationEnabled: false} }
+const key = { keyID: 'KID1', keyArn: 'arn:aws:kms::0:key/KID1', creationDate: DATE, keyUsage: 'ENCRYPT_DECRYPT', keySpec: 'SYMMETRIC_DEFAULT', status: 'Enabled', aliases: ['alias/my-key', 'alias/other'] }
+let keyDetail: Record<string, unknown> = {}
+const fullKeyDetail = {
+  keyId: 'KID1',
+  arn: 'arn:aws:kms::0:key/KID1-detail',
+  keySpec: 'RSA_2048',
+  keyUsage: 'SIGN_VERIFY',
+  keyManager: 'CUSTOMER',
+  creationDate: DATE,
+  status: 'Enabled',
+  origin: 'AWS_KMS',
+  description: null,
+  tags: tags,
+  expiresAt: DATE,
+  rotationStatus: { keyRotationEnabled: false },
+}
 const keyPolicy = {
   Version: "2012-10-17",
   Statement: [
@@ -58,7 +72,7 @@ const keyPolicy = {
 }
 
 const keyGrants = { grantID: 'GID1', grantee: 'grantee', operations: ['Encrypt'], creationDate: DATE }
-const keyAliases = { aliasName: 'Alias', aliasArn: 'arn:aws:kms::0:alias/Alias', creationDate: DATE }
+const keyAliases = { aliasName: 'alias/KID1-alias', aliasArn: 'arn:aws:kms::0:alias/KID1-alias', creationDate: DATE }
 
 function mockFetchByUrl() {
   globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
@@ -93,6 +107,7 @@ function renderKMS(path = '/resources/kms') {
 
 beforeEach(() => {
   localStorage.clear()
+  keyDetail = fullKeyDetail
   mockFetchByUrl()
 })
 
@@ -114,6 +129,30 @@ describe('CloudscapeKMSBrowser (via registry dispatch)', () => {
     expect((await screen.findAllByText('Enabled')).length).toBeGreaterThan(0)
     expect(await screen.findByText('AWS_KMS')).toBeInTheDocument()
     expect((await screen.findAllByText(DATE)).length).toBeGreaterThan(0)
+  })
+
+  it('shows the aliases of each key in the key list', async () => {
+    renderKMS()
+    expect((await screen.findAllByText('Alias')).length).toBeGreaterThan(0)
+    expect(await screen.findByText('alias/my-key, alias/other')).toBeInTheDocument()
+  })
+
+  it('shows the full key metadata in the details tab', async () => {
+    renderKMS('/resources/kms?id=KID1')
+    expect(await screen.findByText('arn:aws:kms::0:key/KID1-detail')).toBeInTheDocument()
+    expect(screen.getByText('RSA_2048')).toBeInTheDocument()
+    expect(screen.getByText('SIGN_VERIFY')).toBeInTheDocument()
+    expect(screen.getByText('CUSTOMER')).toBeInTheDocument()
+    expect(screen.getByText('Key manager')).toBeInTheDocument()
+    expect(screen.getByText('Creation date')).toBeInTheDocument()
+  })
+
+  it('shows the details when the rotation status is unavailable', async () => {
+    keyDetail = { ...fullKeyDetail, origin: 'EXTERNAL', tags: [], rotationStatus: {} }
+    renderKMS('/resources/kms?id=KID1')
+    expect(await screen.findByText('EXTERNAL')).toBeInTheDocument()
+    expect(screen.getByText('Key Rotation Enabled')).toBeInTheDocument()
+    expect(screen.queryByText('undefined')).not.toBeInTheDocument()
   })
 
   it('shows the key policy', async () => {
@@ -146,8 +185,8 @@ describe('CloudscapeKMSBrowser (via registry dispatch)', () => {
   it('displays a table of aliases for a key', async () => {
     renderKMS('/resources/kms?id=KID1')
     fireEvent.click(await screen.findByText('Aliases'))
-    expect(await screen.findByText('Alias')).toBeInTheDocument()
-    expect(await screen.findByText('arn:aws:kms::0:alias/Alias')).toBeInTheDocument()
+    expect(await screen.findByText('alias/KID1-alias')).toBeInTheDocument()
+    expect(await screen.findByText('arn:aws:kms::0:alias/KID1-alias')).toBeInTheDocument()
     expect((await screen.findAllByText(DATE)).length).toBeGreaterThan(0)
   })
 })
