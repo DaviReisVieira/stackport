@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import boto3
 import botocore.session
 import pytest
+from botocore.stub import Stubber
 from click.testing import CliRunner
 
 from backend.cli import cli
@@ -19,7 +20,7 @@ from backend.routes.resources import (
     _extract_id,
     _summarize_item,
 )
-from backend.routes.stats import _GROUPED_ITEMS, _METHOD_KWARGS, _PER_PARENT, SERVICE_REGISTRY
+from backend.routes.stats import _GROUPED_ITEMS, _METHOD_KWARGS, _PAGINATED, _PER_PARENT, SERVICE_REGISTRY, list_items
 
 
 def _registry_methods() -> set[tuple[str, str]]:
@@ -103,6 +104,35 @@ class TestListingQuirks:
         for (boto3_service, method), (parent_method, *_) in _PER_PARENT.items():
             assert (boto3_service, method) in methods
             assert (boto3_service, parent_method) in methods
+
+    def test_paginated_calls_are_registered(self):
+        assert set(_PAGINATED) <= _registry_methods()
+
+    def test_paginated_calls_are_not_per_parent(self):
+        # list_items follows the pages before it gets to the per-parent loop,
+        # so an entry in both would quietly lose that loop.
+        assert not set(_PAGINATED) & set(_PER_PARENT)
+
+    @pytest.mark.parametrize(("boto3_service", "method"), sorted(_PAGINATED), ids=lambda value: str(value))
+    def test_paginated_calls_ask_for_their_page_size(self, boto3_service, method):
+        # The live stats loop lists every couple of seconds, so each page should
+        # be as large as the API allows. A paginator botocore doesn't have fails here too.
+        client = boto3.client(
+            boto3_service,
+            region_name="us-east-1",
+            endpoint_url="http://127.0.0.1:9",
+            aws_access_key_id="test",
+            aws_secret_access_key="test",
+        )
+        assert client.can_paginate(method)
+        operation = client.meta.method_to_api_mapping[method]
+        paginator = botocore.session.get_session().get_paginator_model(boto3_service).get_paginator(operation)
+        response_key = next(e[3] for entries in SERVICE_REGISTRY.values() for e in entries if e[1:3] == (boto3_service, method))
+        expected = {**_METHOD_KWARGS.get((boto3_service, method), {}), paginator["limit_key"]: _PAGINATED[(boto3_service, method)]}
+        with Stubber(client) as stubber:
+            stubber.add_response(method, {response_key: []}, expected)
+            assert list_items(client, boto3_service, method, response_key) == []
+            stubber.assert_no_pending_responses()
 
 
 class TestDetailQuirks:

@@ -78,7 +78,7 @@ StackPort takes part in Hacktoberfest. Pull requests are welcome all year, and i
    "myservice": [("resource_type", "boto3_service", "list_method", "ResponseKey")],
    ```
    The key is the name the service signs its requests with, which emulators route by and boto3 sometimes spells differently: `monitoring` for CloudWatch, `es` for OpenSearch.
-2. If the list API needs extra parameters, add them to `_METHOD_KWARGS` in the same file. If its response groups the resources (EC2 reservations hold instances), add it to `_GROUPED_ITEMS`; if each call only covers one parent (EventBridge rules, one event bus at a time), add it to `_PER_PARENT`.
+2. If the list API needs extra parameters, add them to `_METHOD_KWARGS` in the same file. If its response groups the resources (EC2 reservations hold instances), add it to `_GROUPED_ITEMS`; if each call only covers one parent (EventBridge rules, one event bus at a time), add it to `_PER_PARENT`. If the API returns its results in pages (IAM stops at 100 roles a page), add it to `_PAGINATED` with the largest page size the API allows, and every page is followed.
 3. **`backend/routes/resources.py`**: add to `DESCRIBE_REGISTRY`:
    ```python
    ("myservice", "resource_type"): ("boto3_service", "describe_method", "IdParam", "ResponseKey"),
