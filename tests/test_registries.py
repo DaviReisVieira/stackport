@@ -2,11 +2,14 @@
 
 import csv
 import io
+import re
 from unittest.mock import MagicMock
 
 import boto3
 import botocore.session
 import pytest
+from botocore import xform_name
+from botocore.exceptions import DataNotFoundError
 from botocore.stub import Stubber
 from click.testing import CliRunner
 
@@ -20,11 +23,61 @@ from backend.routes.resources import (
     _extract_id,
     _summarize_item,
 )
-from backend.routes.stats import _GROUPED_ITEMS, _METHOD_KWARGS, _PAGINATED, _PER_PARENT, SERVICE_REGISTRY, list_items
+from backend.routes.stats import (
+    _GROUPED_ITEMS,
+    _METHOD_KWARGS,
+    _PAGINATED,
+    _PAGINATORS,
+    _PER_PARENT,
+    SERVICE_REGISTRY,
+    list_items,
+)
+
+_SESSION = botocore.session.get_session()
 
 
 def _registry_methods() -> set[tuple[str, str]]:
     return {(boto3_service, method) for entries in SERVICE_REGISTRY.values() for _, boto3_service, method, _ in entries}
+
+
+def _response_key(boto3_service: str, method: str) -> str:
+    return next(e[3] for entries in SERVICE_REGISTRY.values() for e in entries if e[1:3] == (boto3_service, method))
+
+
+def _operation(boto3_service: str, method: str):
+    model = _SESSION.get_service_model(boto3_service)
+    return model.operation_model(next(name for name in model.operation_names if xform_name(name) == method))
+
+
+def _botocore_paginator(boto3_service: str, method: str) -> dict | None:
+    try:
+        return _SESSION.get_paginator_model(boto3_service).get_paginator(_operation(boto3_service, method).name)
+    except (DataNotFoundError, ValueError):
+        return None
+
+
+def _paging_config(boto3_service: str, method: str) -> dict:
+    return _botocore_paginator(boto3_service, method) or _PAGINATORS[(boto3_service, method)]
+
+
+def _first_call_params(boto3_service: str, method: str) -> dict:
+    """What a listing's first call should ask for: its extra parameters and its page size."""
+    params = dict(_METHOD_KWARGS.get((boto3_service, method), {}))
+    size = _PAGINATED.get((boto3_service, method))
+    if size is not None:
+        params[_paging_config(boto3_service, method)["limit_key"]] = size
+    return params
+
+
+def _empty_answer(boto3_service: str, method: str) -> dict:
+    """An answer with nothing listed: only the members the operation's model requires, left blank."""
+
+    def blank(shape):
+        if shape.type_name == "structure":
+            return {name: blank(shape.members[name]) for name in shape.required_members}
+        return {"string": "", "integer": 0, "long": 0, "boolean": False, "list": []}[shape.type_name]
+
+    return blank(_operation(boto3_service, method).output_shape)
 
 
 class TestServiceRegistry:
@@ -108,15 +161,44 @@ class TestListingQuirks:
     def test_paginated_calls_are_registered(self):
         assert set(_PAGINATED) <= _registry_methods()
 
-    def test_paginated_calls_are_not_per_parent(self):
-        # list_items follows the pages before it gets to the per-parent loop,
-        # so an entry in both would quietly lose that loop.
-        assert not set(_PAGINATED) & set(_PER_PARENT)
+    @pytest.mark.parametrize(("boto3_service", "method"), sorted(_registry_methods()), ids=str)
+    def test_list_calls_botocore_can_page_follow_their_pages(self, boto3_service, method):
+        # Left out of _PAGINATED, such a listing would stop at its first page.
+        if _botocore_paginator(boto3_service, method) is not None:
+            assert (boto3_service, method) in _PAGINATED
 
-    @pytest.mark.parametrize(("boto3_service", "method"), sorted(_PAGINATED), ids=lambda value: str(value))
-    def test_paginated_calls_ask_for_their_page_size(self, boto3_service, method):
-        # The live stats loop lists every couple of seconds, so each page should
-        # be as large as the API allows. A paginator botocore doesn't have fails here too.
+    def test_own_paginators_are_only_for_calls_botocore_cant_page(self):
+        for key in _PAGINATORS:
+            assert key in _PAGINATED
+            assert _botocore_paginator(*key) is None
+
+    @pytest.mark.parametrize(("boto3_service", "method"), sorted(_PAGINATORS), ids=str)
+    def test_own_paginators_name_members_of_the_operation(self, boto3_service, method):
+        config = _PAGINATORS[(boto3_service, method)]
+        operation = _operation(boto3_service, method)
+        inputs, outputs = operation.input_shape.members, operation.output_shape.members
+        assert config["input_token"] in inputs
+        assert config["limit_key"] in inputs
+        assert re.match(r"\w+", config["output_token"]).group() in outputs
+        assert config.get("more_results", next(iter(outputs))) in outputs
+
+    @pytest.mark.parametrize(("boto3_service", "method"), sorted(_PAGINATED), ids=str)
+    def test_page_sizes_fit_the_api(self, boto3_service, method):
+        operation = _operation(boto3_service, method)
+        limit_key = _paging_config(boto3_service, method).get("limit_key")
+        size = _PAGINATED[(boto3_service, method)]
+        if size is None:
+            # Left to the API, which then mustn't require one.
+            assert limit_key not in operation.input_shape.required_members
+            return
+        shape = operation.input_shape.members[limit_key]
+        assert shape.type_name == "integer"
+        assert shape.metadata.get("min", 1) <= size <= shape.metadata.get("max", size)
+
+    @pytest.mark.parametrize(("boto3_service", "method"), sorted(_PAGINATED), ids=str)
+    def test_listings_ask_for_their_page_size(self, boto3_service, method):
+        # The live stats list every couple of seconds, so each page should be as
+        # large as the API allows.
         client = boto3.client(
             boto3_service,
             region_name="us-east-1",
@@ -124,13 +206,16 @@ class TestListingQuirks:
             aws_access_key_id="test",
             aws_secret_access_key="test",
         )
-        assert client.can_paginate(method)
-        operation = client.meta.method_to_api_mapping[method]
-        paginator = botocore.session.get_session().get_paginator_model(boto3_service).get_paginator(operation)
-        response_key = next(e[3] for entries in SERVICE_REGISTRY.values() for e in entries if e[1:3] == (boto3_service, method))
-        expected = {**_METHOD_KWARGS.get((boto3_service, method), {}), paginator["limit_key"]: _PAGINATED[(boto3_service, method)]}
+        response_key = _response_key(boto3_service, method)
+        params = _first_call_params(boto3_service, method)
         with Stubber(client) as stubber:
-            stubber.add_response(method, {response_key: []}, expected)
+            per_parent = _PER_PARENT.get((boto3_service, method))
+            if per_parent is not None:
+                parent_method, parent_key, parent_field, parameter = per_parent
+                parent = {parent_key: [{parent_field: "default"}]}
+                stubber.add_response(parent_method, parent, _first_call_params(boto3_service, parent_method))
+                params[parameter] = "default"
+            stubber.add_response(method, _empty_answer(boto3_service, method), params)
             assert list_items(client, boto3_service, method, response_key) == []
             stubber.assert_no_pending_responses()
 

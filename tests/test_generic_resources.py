@@ -12,7 +12,7 @@ import io
 import json
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -21,6 +21,7 @@ from botocore.stub import Stubber
 from fastapi.testclient import TestClient
 
 from backend.aws_client import get_client
+from backend.cache import cache
 from backend.main import app
 from backend.routes.resources import DESCRIBE_REGISTRY
 from backend.routes.stats import SERVICE_REGISTRY
@@ -714,11 +715,13 @@ class Stubbed:
     detail_params: dict  # what the detail call is asked for that id
     detail: dict  # the detail call's answer
     shown: dict  # the detail StackPort shows
+    list_params: dict = field(default_factory=dict)  # what the list call is asked for: its page size
 
 
 STUBBED: dict[tuple[str, str], Stubbed] = {
     ("appconfig", "applications"): Stubbed(
         listing={"Items": [{"Id": "q3ex1lf", "Name": "storefront", "Description": "Feature flags"}]},
+        list_params={"MaxResults": 50},
         listed_id="q3ex1lf",
         detail_params={"ApplicationId": "q3ex1lf"},
         detail={"Id": "q3ex1lf", "Name": "storefront", "Description": "Feature flags"},
@@ -766,6 +769,7 @@ STUBBED: dict[tuple[str, str], Stubbed] = {
         },
     ),
     ("verifiedpermissions", "policy_stores"): Stubbed(
+        list_params={"maxResults": 50},
         listing={"policyStores": [{
             "policyStoreId": "PSEXAMPLEabcdefg111111",
             "arn": "arn:aws:verifiedpermissions::123456789012:policy-store/PSEXAMPLEabcdefg111111",
@@ -805,8 +809,8 @@ def test_listed_id_opens_its_detail_where_moto_cant_answer(account, monkeypatch,
 
     with Stubber(get_client(boto3_service, **MOTO.client_kwargs())) as stubber:
         # Listed by the resource browser, then counted by the dashboard.
-        stubber.add_response(list_method, case.listing, {})
-        stubber.add_response(list_method, case.listing, {})
+        stubber.add_response(list_method, case.listing, case.list_params)
+        stubber.add_response(list_method, case.listing, case.list_params)
         stubber.add_response(detail_method, case.detail, case.detail_params)
 
         assert [item["id"] for item in listed(service, res_type)] == [case.listed_id]
@@ -836,3 +840,21 @@ def test_every_listed_id_opens_its_detail(account, monkeypatch, service, res_typ
         resp = detail(service, res_type, res_id)
         assert resp.status_code == 200, f"{res_id}: {resp.text}"
         assert resp.json()["detail"], f"{res_id}: empty detail"
+
+
+def test_lists_longer_than_a_page_are_listed_and_counted_in_full(account, monkeypatch):
+    logs, ssm, sns = aws("logs"), aws("ssm"), aws("sns")
+    for i in range(60):
+        logs.create_log_group(logGroupName=f"/stackport/{i:03d}")
+        ssm.put_parameter(Name=f"/stackport/{i:03d}", Value="v", Type="String")
+    for i in range(105):
+        sns.create_topic(Name=f"stackport-{i:03d}")
+    # moto pages these the way AWS does, so each takes more than one call.
+    assert "nextToken" in logs.describe_log_groups(limit=50)
+    assert "NextToken" in ssm.describe_parameters(MaxResults=50)
+    assert "NextToken" in sns.list_topics()
+
+    for service, res_type, expected in (("logs", "log_groups", 60), ("ssm", "parameters", 60), ("sns", "topics", 105)):
+        assert len(listed(service, res_type)) == expected
+        cache.delete(f"{MOTO.cache_scope()}:stats")  # the stats of the service before
+        assert counted(monkeypatch, service, res_type) == expected
