@@ -40,7 +40,7 @@ Requires a running AWS-compatible emulator (:4566 for most; AWS Emulator serves 
 - `emulator_profiles.py`: `PROFILES`, one entry per detector id: the emulator's docs URL, its known limits (`service` says which view also shows one: `s3`, `lambda`, or none) and its fixed reset path. `with_profile()` adds it as `emulator.profile` in `/api/health` and connection checks. `POST /api/endpoints/{name}/reset` identifies the saved endpoint's emulator afresh, POSTs the reset path to that endpoint's own URL (verified TLS, no credentials, no redirects) and drops the URL's cached stats; `ReadOnlyMiddleware` treats it as a write. Every fact there is checked against the emulator itself; an emulator without a feature simply leaves it out
 - `routes/common.py` — `get_endpoint_url` FastAPI dependency resolves `?endpoint=` query param → endpoint URL
 - `cache.py` — Thread-safe `TTLCache` singleton (dict + timestamps + threading.Lock)
-- `routes/stats.py` — `GET /api/stats` — probes 51 services concurrently via ThreadPoolExecutor, cached 5s
+- `routes/stats.py` — `GET /api/stats` — probes 51 services concurrently via ThreadPoolExecutor, cached 5s; a count that takes more than one page is kept 60 s (`count_items`)
 - `routes/resources.py` — `GET /api/resources/{svc}` and `GET /api/resources/{svc}/{type}/{id}` — generic list/detail
 - `routes/s3.py` — `GET /api/s3/buckets`, `/api/s3/buckets/{name}/objects`, `/api/s3/buckets/{name}/objects/{key}` — S3-specific with download support
 - `invoke_urls.py`: `FORMATS`: emulator id -> where it serves API Gateway stages and Lambda function URLs (a path on the endpoint, or a Host header sent to it); `aws_target` builds AWS's execute-api and lambda-url hosts. Add an emulator by adding an entry
@@ -60,8 +60,9 @@ Requires a running AWS-compatible emulator (:4566 for most; AWS Emulator serves 
 **Key registries in backend:**
 - `SERVICE_REGISTRY` (stats.py) — maps service name → list of `(resource_type, boto3_service, method, response_key)` tuples. 51 services, keyed by the name each signs requests with (`monitoring`, `es`), `stepfunctions` aside.
 - `DESCRIBE_REGISTRY` (resources.py) — maps `(service, resource_type)` → boto3 describe call for detail views.
-- `_METHOD_KWARGS` (stats.py) — extra params for APIs that require them (cognito `MaxResults`, wafv2 `Scope`, iam `Scope=Local`).
-- `_GROUPED_ITEMS` / `_PER_PARENT` / `_PAGINATED` (stats.py) — list calls whose resources sit inside groups (EC2 reservations), that cover one parent per call (EventBridge rules per bus), or whose pages are followed to the last one with the page size given (IAM roles, users and policies, 1000 a page). `list_items()` applies them; the dashboard count, generic listing, CLI and Learn checks all go through it.
+- `_METHOD_KWARGS` (stats.py) — extra params for APIs that require them (wafv2 `Scope`, iam `Scope=Local`).
+- `_GROUPED_ITEMS` / `_PER_PARENT` (stats.py) — list calls whose resources sit inside groups (EC2 reservations) or that cover one parent per call (EventBridge rules per bus). `list_items()` applies them; the generic listing, CLI, Learn checks and detail lookups all go through it, and the dashboard through `count_items()`.
+- `_PAGINATED` / `_PAGINATORS` (stats.py) — every registry list call that comes in pages, with the page size to ask for (the largest the API allows, or `None` to leave it to the API: Cognito requires one, SQS only pages with one), and how to follow the pages of the few botocore has no paginator for. `list_items()` follows every page, through the client's own method; `count_items()` asks for the first page each time and counts a longer list in full at most every `_FULL_COUNT_SECONDS` (60), since the live stats probe every 2 s. A test fails for a call botocore can page that isn't in `_PAGINATED`, and for a page size outside the model's range.
 - `_DESCRIBE_KWARGS` / `_DESCRIBE_FROM_LISTING` (resources.py) — extra params for detail calls (SQS `AttributeNames`), and detail calls that need more of the resource than its id (a rule's event bus), found through the listing. `describe_resource()` serves both the detail route and `stackport describe`.
 - `tests/test_generic_resources.py` creates one resource per detail lookup in moto and opens every listed id: a new `DESCRIBE_REGISTRY` entry needs a creator there, or a `STUBBED` case (botocore's Stubber) where moto lacks the calls.
 
@@ -136,7 +137,7 @@ Adding an anchor: add the id to **both** `backend/learn/hotspots.py` and `ui/src
 ## Adding a New Service to the Backend
 
 1. Add entries to `SERVICE_REGISTRY` in `backend/routes/stats.py` — `(resource_type, boto3_service, method, response_key)`
-2. If the list API needs extra kwargs, add to `_METHOD_KWARGS` in `stats.py` (and `_GROUPED_ITEMS` / `_PER_PARENT` / `_PAGINATED` for grouped, per-parent or paged listings)
+2. If the list API needs extra kwargs, add to `_METHOD_KWARGS` in `stats.py` (and `_GROUPED_ITEMS` / `_PER_PARENT` for grouped or per-parent listings). If it comes in pages, add it to `_PAGINATED` with the largest page size the API allows (`_PAGINATORS` too when botocore has no paginator for it)
 3. Add detail lookup to `DESCRIBE_REGISTRY` in `backend/routes/resources.py` (plus `_DESCRIBE_KWARGS` / `_DESCRIBE_FROM_LISTING` if the id alone isn't enough)
 4. Add ID field names to `_ID_FIELDS` in `resources.py`, or a `_PREFERRED_ID_FIELD` entry when another field of the item comes first
 5. Add the service to `STACKPORT_SERVICES` default in `backend/config.py`
