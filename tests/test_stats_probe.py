@@ -2,15 +2,18 @@
 
 from unittest.mock import MagicMock, patch
 
+import boto3
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError, SSLError
+from botocore.exceptions import ClientError, EndpointConnectionError, PaginationError, SSLError
+from botocore.stub import Stubber
 from fastapi.testclient import TestClient
 
 from backend.aws_errors import ClassifiedError, ErrorKind
+from backend.cache import cache
 from backend.main import app
 from backend.routes import stats
 from backend.routes.common import EndpointInfo
-from backend.routes.stats import _probe_service, _service_result, collect_stats, summarize_problem
+from backend.routes.stats import _probe_service, _service_result, collect_stats, count_items, list_items, summarize_problem
 from tests.fake_endpoint import FakeEndpoint, ministack_s3_fallback
 
 
@@ -173,6 +176,7 @@ def test_probe_reuses_endpoint_info_kwargs():
     args, kwargs = probe.call_args
     assert args == ("s3", "https://x:1", "eu-west-1")
     assert kwargs["tls_verify"] is False
+    assert kwargs["count_scope"] == ep.cache_scope()
 
 
 class TestFailingFast:
@@ -287,3 +291,167 @@ def test_aws_emulator_ca_that_doesnt_verify(tmp_path, monkeypatch):
     problem = stats._explain_aws_emulator_problem(EndpointInfo(url="https://127.0.0.1:9297", region=None), untrusted)
     assert "Restart the emulator" in problem["hint"]
     assert "CA bundle" not in problem["hint"]
+
+
+def stubbed_client(service: str):
+    """A real client for ``service`` that never leaves the process: Stubber answers it."""
+    return boto3.client(
+        service,
+        region_name="us-east-1",
+        endpoint_url="http://127.0.0.1:9",
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+
+
+class TestFollowingPages:
+    def test_every_page_is_listed(self):
+        sqs = stubbed_client("sqs")
+        with Stubber(sqs) as stubber:
+            stubber.add_response("list_queues", {"QueueUrls": ["q1", "q2"], "NextToken": "t1"}, {"MaxResults": 1000})
+            stubber.add_response("list_queues", {"QueueUrls": ["q3"]}, {"MaxResults": 1000, "NextToken": "t1"})
+            assert list_items(sqs, "sqs", "list_queues", "QueueUrls") == ["q1", "q2", "q3"]
+            stubber.assert_no_pending_responses()
+
+    def test_a_marker_without_more_to_come_ends_the_list(self):
+        # KMS says whether it cut the list short; a marker alone isn't another page.
+        kms = stubbed_client("kms")
+        with Stubber(kms) as stubber:
+            stubber.add_response("list_keys", {"Keys": [{"KeyId": "k1"}], "NextMarker": "m1", "Truncated": False}, {"Limit": 1000})
+            assert list_items(kms, "kms", "list_keys", "Keys") == [{"KeyId": "k1"}]
+            stubber.assert_no_pending_responses()
+
+    def test_firehose_carries_on_after_the_last_name(self):
+        firehose = stubbed_client("firehose")
+        with Stubber(firehose) as stubber:
+            stubber.add_response(
+                "list_delivery_streams", {"DeliveryStreamNames": ["a", "b"], "HasMoreDeliveryStreams": True}, {"Limit": 10000}
+            )
+            stubber.add_response(
+                "list_delivery_streams",
+                {"DeliveryStreamNames": ["c"], "HasMoreDeliveryStreams": False},
+                {"Limit": 10000, "ExclusiveStartDeliveryStreamName": "b"},
+            )
+            assert list_items(firehose, "firehose", "list_delivery_streams", "DeliveryStreamNames") == ["a", "b", "c"]
+            stubber.assert_no_pending_responses()
+
+    def test_each_parent_has_its_pages_followed(self):
+        events = stubbed_client("events")
+        with Stubber(events) as stubber:
+            stubber.add_response("list_event_buses", {"EventBuses": [{"Name": "default"}, {"Name": "orders"}]}, {"Limit": 100})
+            stubber.add_response("list_rules", {"Rules": [{"Name": "r1"}], "NextToken": "n1"}, {"EventBusName": "default", "Limit": 100})
+            stubber.add_response(
+                "list_rules", {"Rules": [{"Name": "r2"}]}, {"EventBusName": "default", "Limit": 100, "NextToken": "n1"}
+            )
+            stubber.add_response("list_rules", {"Rules": [{"Name": "r3"}]}, {"EventBusName": "orders", "Limit": 100})
+            assert list_items(events, "events", "list_rules", "Rules") == [
+                {"EventBusName": "default", "Name": "r1"},
+                {"EventBusName": "default", "Name": "r2"},
+                {"EventBusName": "orders", "Name": "r3"},
+            ]
+            stubber.assert_no_pending_responses()
+
+    def test_the_same_token_twice_is_an_error_not_a_loop(self):
+        sqs = stubbed_client("sqs")
+        with Stubber(sqs) as stubber:
+            stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000})
+            stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000, "NextToken": "t1"})
+            with pytest.raises(PaginationError):
+                list_items(sqs, "sqs", "list_queues", "QueueUrls")
+
+
+@pytest.fixture
+def count_key():
+    key = "test-scope:counts:sqs:queues"
+    cache.delete(key)
+    yield key
+    cache.delete(key)
+
+
+class TestCounting:
+    """The live stats ask for the first page each time, and count longer lists once a minute."""
+
+    def test_a_list_that_fits_on_one_page_takes_one_call(self, count_key):
+        sqs = stubbed_client("sqs")
+        with Stubber(sqs) as stubber:
+            stubber.add_response("list_queues", {"QueueUrls": ["q1", "q2"]}, {"MaxResults": 1000})
+            assert count_items(sqs, "sqs", "list_queues", "QueueUrls", count_key) == 2
+            stubber.assert_no_pending_responses()
+        assert cache.get(count_key) is None
+
+    def test_a_longer_list_is_counted_in_full_then_kept(self, count_key):
+        sqs = stubbed_client("sqs")
+        first_page = ({"QueueUrls": ["q1", "q2"], "NextToken": "t1"}, {"MaxResults": 1000})
+        last_page = ({"QueueUrls": ["q3"]}, {"MaxResults": 1000, "NextToken": "t1"})
+        with Stubber(sqs) as stubber:
+            # The first page shows there's more, so every page is listed.
+            for answer, params in (first_page, first_page, last_page):
+                stubber.add_response("list_queues", answer, params)
+            assert count_items(sqs, "sqs", "list_queues", "QueueUrls", count_key) == 3
+            stubber.assert_no_pending_responses()
+
+            # Within the minute, the first page alone: it still shows more, so the count is kept.
+            stubber.add_response("list_queues", *first_page)
+            assert count_items(sqs, "sqs", "list_queues", "QueueUrls", count_key) == 3
+            stubber.assert_no_pending_responses()
+
+            # Once the list fits on one page again, its count is exact right away.
+            stubber.add_response("list_queues", {"QueueUrls": ["q1"]}, {"MaxResults": 1000})
+            assert count_items(sqs, "sqs", "list_queues", "QueueUrls", count_key) == 1
+            stubber.assert_no_pending_responses()
+
+    def test_the_kept_count_lasts_a_minute(self, count_key, monkeypatch):
+        sqs = stubbed_client("sqs")
+        set_calls = []
+        monkeypatch.setattr(stats.cache, "set", lambda key, value, ttl=None: set_calls.append((key, value, ttl)))
+        with Stubber(sqs) as stubber:
+            stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000})
+            stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000})
+            stubber.add_response("list_queues", {"QueueUrls": ["q2"]}, {"MaxResults": 1000, "NextToken": "t1"})
+            count_items(sqs, "sqs", "list_queues", "QueueUrls", count_key)
+        assert set_calls == [(count_key, 2, 60)]
+
+    def test_without_a_key_every_page_is_counted(self):
+        sqs = stubbed_client("sqs")
+        with Stubber(sqs) as stubber:
+            stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000})
+            stubber.add_response("list_queues", {"QueueUrls": ["q2"]}, {"MaxResults": 1000, "NextToken": "t1"})
+            assert count_items(sqs, "sqs", "list_queues", "QueueUrls") == 2
+            stubber.assert_no_pending_responses()
+
+    def test_a_parent_with_more_rules_than_a_page_counts_them_all(self):
+        events = stubbed_client("events")
+        key = "test-scope:counts:events:rules"
+        cache.delete(key)
+        try:
+            with Stubber(events) as stubber:
+                buses = ({"EventBuses": [{"Name": "default"}]}, {"Limit": 100})
+                rules_page = ({"Rules": [{"Name": "r1"}], "NextToken": "n1"}, {"EventBusName": "default", "Limit": 100})
+                rules_rest = ({"Rules": [{"Name": "r2"}]}, {"EventBusName": "default", "Limit": 100, "NextToken": "n1"})
+                stubber.add_response("list_event_buses", *buses)
+                stubber.add_response("list_rules", *rules_page)
+                stubber.add_response("list_event_buses", *buses)
+                stubber.add_response("list_rules", *rules_page)
+                stubber.add_response("list_rules", *rules_rest)
+                assert count_items(events, "events", "list_rules", "Rules", key) == 2
+                stubber.assert_no_pending_responses()
+        finally:
+            cache.delete(key)
+
+    @patch("backend.routes.stats.get_client")
+    def test_the_probe_keeps_counts_per_endpoint(self, mock_get_client):
+        sqs = stubbed_client("sqs")
+        mock_get_client.return_value = sqs
+        scope = EndpointInfo(url="http://localhost:4566", region=None).cache_scope()
+        key = f"{scope}:counts:sqs:queues"
+        cache.delete(key)
+        try:
+            with Stubber(sqs) as stubber:
+                stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000})
+                stubber.add_response("list_queues", {"QueueUrls": ["q1"], "NextToken": "t1"}, {"MaxResults": 1000})
+                stubber.add_response("list_queues", {"QueueUrls": ["q2"]}, {"MaxResults": 1000, "NextToken": "t1"})
+                _, result = _probe_service("sqs", "http://localhost:4566", count_scope=scope)
+            assert result["resources"] == {"queues": 2}
+            assert cache.get(key) == 2
+        finally:
+            cache.delete(key)

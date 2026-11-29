@@ -1,9 +1,16 @@
+import functools
 import importlib.metadata
 import logging
 import time
 from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import NamedTuple
 
+import botocore.loaders
+import jmespath
+from botocore import xform_name
+from botocore.exceptions import DataNotFoundError, PaginationError
 from fastapi import APIRouter, Depends
 
 from backend.aws_client import get_client
@@ -170,21 +177,108 @@ def health(ep: EndpointInfo = Depends(get_endpoint_info)):
 
 # Some APIs require extra parameters to call
 _METHOD_KWARGS: dict[tuple[str, str], dict] = {
-    ("cognito-idp", "list_user_pools"): {"MaxResults": 60},
-    ("cognito-identity", "list_identity_pools"): {"MaxResults": 60},
     ("wafv2", "list_web_acls"): {"Scope": "REGIONAL"},
     # The account's own policies, which is what the IAM view lists: without a
     # scope, every AWS managed policy is counted too.
     ("iam", "list_policies"): {"Scope": "Local"},
 }
 
-# List calls whose results come in pages, followed to the last one, with the page
-# size to ask for. IAM returns 100 items a page unless asked for up to 1000.
-_PAGINATED: dict[tuple[str, str], int] = {
+# List calls whose results come in pages, followed to the last one: (boto3
+# service, method) -> the page size to ask for, the largest the API allows, or
+# None to leave it to the API (no size parameter, one it fixes itself, or one
+# that only takes strings). Asking for the largest keeps the calls down, which
+# matters because the live stats list everything every couple of seconds. Some
+# sizes do more than that: SQS only says there's another page when given one,
+# and Cognito requires it.
+_PAGINATED: dict[tuple[str, str], int | None] = {
+    ("acm", "list_certificates"): 1000,
+    ("apigateway", "get_rest_apis"): 500,
+    ("apigatewayv2", "get_apis"): None,
+    ("appconfig", "list_applications"): 50,
+    ("appsync", "list_graphql_apis"): 25,
+    ("athena", "list_work_groups"): 50,
+    ("batch", "describe_compute_environments"): 100,
+    ("batch", "describe_job_queues"): 100,
+    ("bedrock", "list_custom_models"): 1000,
+    ("cloudformation", "list_stacks"): None,
+    ("cloudfront", "list_distributions"): None,
+    ("cloudwatch", "describe_alarms"): 100,
+    ("cloudwatch", "list_dashboards"): None,
+    ("codebuild", "list_projects"): None,
+    ("codecommit", "list_repositories"): None,
+    ("codedeploy", "list_applications"): None,
+    ("codepipeline", "list_pipelines"): 1000,
+    ("cognito-identity", "list_identity_pools"): 60,
+    ("cognito-idp", "list_user_pools"): 60,
+    ("dynamodb", "list_tables"): 100,
+    ("ec2", "describe_instances"): 1000,
+    ("ec2", "describe_security_groups"): 1000,
+    ("ec2", "describe_subnets"): 1000,
+    ("ec2", "describe_volumes"): 500,
+    ("ec2", "describe_vpcs"): 1000,
+    ("ecr", "describe_repositories"): 1000,
+    ("ecs", "list_clusters"): 100,
+    ("ecs", "list_task_definitions"): 100,
+    ("efs", "describe_file_systems"): None,
+    ("eks", "list_clusters"): 100,
+    ("elasticache", "describe_cache_clusters"): 100,
+    ("elbv2", "describe_load_balancers"): 400,
+    ("emr", "list_clusters"): None,
+    ("events", "list_event_buses"): 100,
+    ("events", "list_rules"): 100,
+    ("firehose", "list_delivery_streams"): 10000,
+    ("glue", "get_crawlers"): 1000,
+    ("glue", "get_databases"): 100,
+    ("iam", "list_policies"): 1000,
     ("iam", "list_roles"): 1000,
     ("iam", "list_users"): 1000,
-    ("iam", "list_policies"): 1000,
+    ("kafka", "list_clusters"): 100,
+    ("kinesis", "list_streams"): 100,
+    ("kms", "list_keys"): 1000,
+    ("lambda", "list_functions"): 50,
+    ("logs", "describe_log_groups"): 50,
+    ("pipes", "list_pipes"): 100,
+    ("rds", "describe_db_clusters"): 100,
+    ("rds", "describe_db_instances"): 100,
+    ("route53", "list_hosted_zones"): None,
+    ("s3", "list_buckets"): 10000,
+    ("scheduler", "list_schedule_groups"): 100,
+    ("scheduler", "list_schedules"): 100,
+    ("secretsmanager", "list_secrets"): 100,
+    ("servicediscovery", "list_namespaces"): 100,
+    ("servicediscovery", "list_services"): 100,
+    ("ses", "list_configuration_sets"): None,
+    ("ses", "list_identities"): 1000,
+    ("ses", "list_templates"): 100,
+    ("sns", "list_topics"): None,
+    ("sqs", "list_queues"): 1000,
+    ("ssm", "describe_parameters"): 50,
+    ("stepfunctions", "list_state_machines"): 1000,
+    ("verifiedpermissions", "list_policy_stores"): 50,
+    ("wafv2", "list_web_acls"): 100,
+    ("xray", "get_groups"): None,
 }
+
+# How to follow the pages of the _PAGINATED calls botocore has no paginator for,
+# written the way botocore writes its own.
+_PAGINATORS: dict[tuple[str, str], dict] = {
+    ("athena", "list_work_groups"): {"input_token": "NextToken", "output_token": "NextToken", "limit_key": "MaxResults"},
+    ("events", "list_event_buses"): {"input_token": "NextToken", "output_token": "NextToken", "limit_key": "Limit"},
+    # Firehose carries on after the last name it listed, as long as it says there are more.
+    ("firehose", "list_delivery_streams"): {
+        "input_token": "ExclusiveStartDeliveryStreamName",
+        "output_token": "DeliveryStreamNames[-1]",
+        "more_results": "HasMoreDeliveryStreams",
+        "limit_key": "Limit",
+    },
+    ("wafv2", "list_web_acls"): {"input_token": "NextMarker", "output_token": "NextMarker", "limit_key": "Limit"},
+}
+
+# How long the dashboard keeps a count that took more than one page. The live
+# stats are probed every couple of seconds, and the first page is enough to see
+# whether a list still fits on one; a longer list is counted again at most this
+# often.
+_FULL_COUNT_SECONDS = 60
 
 # Responses that group their resources: (boto3 service, method) -> the key that
 # holds the resources inside each group. describe_instances answers with
@@ -219,28 +313,132 @@ def _response_items(resp: dict, boto3_service: str, method_name: str, response_k
     return ungroup(items, boto3_service, method_name)
 
 
-def list_items(client, boto3_service: str, method_name: str, response_key: str) -> list:
-    """Every resource one SERVICE_REGISTRY entry lists. ``client`` is a ``boto3_service`` client."""
-    kwargs = _METHOD_KWARGS.get((boto3_service, method_name), {})
+class _Paging(NamedTuple):
+    limit_key: str | None
+    input_tokens: list[str]
+    output_tokens: list[jmespath.parser.ParsedResult]
+    more_results: jmespath.parser.ParsedResult | None
+
+
+def _as_list(value) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+_paginator_loader = botocore.loaders.create_loader()
+
+
+def _paginator_config(boto3_service: str, method_name: str) -> dict | None:
+    """How a list call's pages are followed, in botocore's paginator form, or None if it has none."""
+    if (boto3_service, method_name) in _PAGINATORS:
+        return _PAGINATORS[(boto3_service, method_name)]
+    try:
+        configs = _paginator_loader.load_service_model(boto3_service, "paginators-1")["pagination"]
+    except DataNotFoundError:
+        return None
+    return next((config for operation, config in configs.items() if xform_name(operation) == method_name), None)
+
+
+@functools.lru_cache(maxsize=None)
+def _paging(boto3_service: str, method_name: str) -> _Paging:
+    config = _paginator_config(boto3_service, method_name)
+    if config is None:
+        raise LookupError(f"No paginator for {boto3_service} {method_name}, which _PAGINATED lists.")
+    more_results = config.get("more_results")
+    return _Paging(
+        limit_key=config.get("limit_key"),
+        input_tokens=_as_list(config["input_token"]),
+        output_tokens=[jmespath.compile(token) for token in _as_list(config["output_token"])],
+        more_results=jmespath.compile(more_results) if more_results else None,
+    )
+
+
+def _pages(client, boto3_service: str, method_name: str, kwargs: dict) -> Iterator[tuple[dict, bool]]:
+    """Each response of a list call, with whether another page follows it.
+
+    Followed the way botocore's paginators do, but through the client's own
+    method, one call per page as it's asked for.
+    """
     method = getattr(client, method_name)
+    if (boto3_service, method_name) not in _PAGINATED:
+        yield method(**kwargs), False
+        return
+    paging = _paging(boto3_service, method_name)
+    params = dict(kwargs)
+    page_size = _PAGINATED[(boto3_service, method_name)]
+    if page_size is not None:
+        params[paging.limit_key] = page_size
+    previous: dict | None = None
+    while True:
+        page = method(**params)
+        tokens = {}
+        if paging.more_results is None or paging.more_results.search(page):
+            for input_token, output_token in zip(paging.input_tokens, paging.output_tokens):
+                if value := output_token.search(page):
+                    tokens[input_token] = value
+        yield page, bool(tokens)
+        if not tokens:
+            return
+        if tokens == previous:
+            # An endpoint that hands back the token it was given would never stop.
+            raise PaginationError(message=f"{method_name} returned the same next token twice: {tokens}")
+        previous = tokens
+        params = {**params, **tokens}
+
+
+def _listing(client, boto3_service: str, method_name: str, response_key: str, first_page_only: bool) -> tuple[list, bool]:
+    """The resources of a listing, and whether that's all of them."""
+    kwargs = _METHOD_KWARGS.get((boto3_service, method_name), {})
     per_parent = _PER_PARENT.get((boto3_service, method_name))
-    if (boto3_service, method_name) in _PAGINATED:
-        page_size = _PAGINATED[(boto3_service, method_name)]
-        pages = client.get_paginator(method_name).paginate(**kwargs, PaginationConfig={"PageSize": page_size})
-        return [
-            item for page in pages for item in _response_items(page, boto3_service, method_name, response_key)
-        ]
     if per_parent is None:
-        return _response_items(method(**kwargs), boto3_service, method_name, response_key)
+        return _collect(client, boto3_service, method_name, response_key, kwargs, first_page_only)
 
     parent_method, parent_key, parent_field, parameter = per_parent
+    parents, complete = _listing(client, boto3_service, parent_method, parent_key, first_page_only)
     items = []
-    for parent in list_items(client, boto3_service, parent_method, parent_key):
+    for parent in parents:
         value = parent[parent_field]
-        resp = method(**kwargs, **{parameter: value})
-        for item in _response_items(resp, boto3_service, method_name, response_key):
-            items.append({parameter: value, **item})
+        found, all_found = _collect(
+            client, boto3_service, method_name, response_key, {**kwargs, parameter: value}, first_page_only
+        )
+        items.extend({parameter: value, **item} for item in found)
+        complete = complete and all_found
+    return items, complete
+
+
+def _collect(
+    client, boto3_service: str, method_name: str, response_key: str, kwargs: dict, first_page_only: bool
+) -> tuple[list, bool]:
+    items = []
+    for page, more in _pages(client, boto3_service, method_name, kwargs):
+        items.extend(_response_items(page, boto3_service, method_name, response_key))
+        if first_page_only:
+            return items, not more
+    return items, True
+
+
+def list_items(client, boto3_service: str, method_name: str, response_key: str) -> list:
+    """Every resource one SERVICE_REGISTRY entry lists, from every page. ``client`` is a ``boto3_service`` client."""
+    items, _ = _listing(client, boto3_service, method_name, response_key, first_page_only=False)
     return items
+
+
+def count_items(client, boto3_service: str, method_name: str, response_key: str, cache_key: str | None = None) -> int:
+    """How many resources one SERVICE_REGISTRY entry lists.
+
+    With ``cache_key``, only the first page is asked for each time (each
+    parent's, for per-parent listings). A list that doesn't fit on it is counted
+    in full and that count kept for ``_FULL_COUNT_SECONDS``.
+    """
+    if cache_key is None:
+        return len(list_items(client, boto3_service, method_name, response_key))
+    items, complete = _listing(client, boto3_service, method_name, response_key, first_page_only=True)
+    if complete:
+        return len(items)
+    count = cache.get(cache_key)
+    if count is None:
+        count = len(list_items(client, boto3_service, method_name, response_key))
+        cache.set(cache_key, count, ttl=_FULL_COUNT_SECONDS)
+    return count
 
 
 def _service_result(resources: dict[str, int], errors: dict[str, ClassifiedError]) -> dict:
@@ -270,10 +468,14 @@ def _service_result(resources: dict[str, int], errors: dict[str, ClassifiedError
     return {"status": "unavailable", "resources": {}, "error": worst.to_dict()}
 
 
-def _probe_service(service: str, endpoint_url: str, region: str | None = None, **client_kwargs) -> tuple[str, dict]:
+def _probe_service(
+    service: str, endpoint_url: str, region: str | None = None, count_scope: str | None = None, **client_kwargs
+) -> tuple[str, dict]:
     """Probe a single service and return (service_name, result_dict).
 
     ``client_kwargs`` are the rest of ``EndpointInfo.client_kwargs()`` (auth and TLS).
+    With ``count_scope`` (the endpoint's ``cache_scope()``), counts that take
+    more than one page are kept for a while, as ``count_items`` describes.
     """
     registry_entries = SERVICE_REGISTRY.get(service)
     if not registry_entries:
@@ -284,7 +486,8 @@ def _probe_service(service: str, endpoint_url: str, region: str | None = None, *
     for index, (resource_type, boto3_service, method_name, response_key) in enumerate(registry_entries):
         try:
             client = get_client(boto3_service, endpoint_url=endpoint_url, region=region, **client_kwargs)
-            resources[resource_type] = len(list_items(client, boto3_service, method_name, response_key))
+            cache_key = f"{count_scope}:counts:{service}:{resource_type}" if count_scope else None
+            resources[resource_type] = count_items(client, boto3_service, method_name, response_key, cache_key)
         except Exception as exc:
             logger.debug("Failed to probe %s/%s", service, resource_type, exc_info=True)
             error = classify(exc) or ClassifiedError(ErrorKind.OTHER, shorten(str(exc)))
@@ -374,13 +577,14 @@ def collect_stats(ep: EndpointInfo) -> dict:
     client_kwargs = ep.client_kwargs()
     endpoint_url = client_kwargs.pop("endpoint_url")
     region = client_kwargs.pop("region")
+    scope = ep.cache_scope()
 
     services: dict[str, dict] = {}
     if enabled_services:
         workers = max(1, min(len(enabled_services), STACKPORT_PROBE_WORKERS))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
-                executor.submit(_probe_service, svc, endpoint_url, region, **client_kwargs): svc
+                executor.submit(_probe_service, svc, endpoint_url, region, count_scope=scope, **client_kwargs): svc
                 for svc in enabled_services
             }
             # An emulator serves every service from one host, so when it can't be
