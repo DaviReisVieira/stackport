@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from backend.aws_emulator import AwsEmulatorFilesError
 from backend.main import app
 from backend.routes import sqs as sqs_routes
+from tests.moto_inprocess import moto_client, moto_routes
 
 client = TestClient(app)
 
@@ -884,9 +885,43 @@ class TestUpdateRedrivePolicy:
         )
         assert resp.status_code == 422
 
+    def test_update_redrive_policy_clear_with_nulls(self, monkeypatch):
+        """Unchecking the DLQ in Edit settings clears the policy instead of 422ing.
+
+        Round trip through the route against moto: create a queue with a DLQ,
+        send the nulls, then check the policy is really gone — no RedrivePolicy
+        on the queue and no source queues left on the DLQ.
+        """
+        import json
+
+        with moto_routes(monkeypatch, sqs_routes):
+            sqs = moto_client("sqs")
+            dlq_url = sqs.create_queue(QueueName="dlq")["QueueUrl"]
+            dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+            queue_url = sqs.create_queue(
+                QueueName="events",
+                Attributes={
+                    "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 3}),
+                },
+            )["QueueUrl"]
+            before = sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=["All"])["Attributes"]
+            assert "RedrivePolicy" in before
+
+            resp = client.put(
+                "/api/sqs/queues/events/redrive-policy",
+                json={"deadLetterTargetArn": None, "maxReceiveCount": None},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["success"] is True
+
+            after = sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=["All"])["Attributes"]
+            assert "RedrivePolicy" not in after
+            assert sqs.list_dead_letter_source_queues(QueueUrl=dlq_url)["queueUrls"] == []
+
     @patch("backend.routes.sqs.get_client")
-    def test_update_redrive_policy_clear_with_nulls(self, mock_get_client):
-        """Unchecking the DLQ in Edit settings clears the policy instead of 422ing."""
+    def test_update_redrive_policy_empty_body_is_rejected(self, mock_get_client):
+        """{} leaves both fields out: a mistake, not a clear — refuse it and touch nothing."""
         mock_sqs = MagicMock()
         mock_get_client.return_value = mock_sqs
         mock_sqs.exceptions.QueueDoesNotExist = type("QueueDoesNotExist", (Exception,), {})
@@ -894,14 +929,10 @@ class TestUpdateRedrivePolicy:
 
         resp = client.put(
             "/api/sqs/queues/test-queue/redrive-policy",
-            json={"deadLetterTargetArn": None, "maxReceiveCount": None},
+            json={},
         )
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["success"] is True
-        attributes = mock_sqs.set_queue_attributes.call_args[1]["Attributes"]
-        assert attributes == {"RedrivePolicy": ""}
-        assert_valid_queue_attributes(attributes)
+        assert resp.status_code == 422
+        mock_sqs.set_queue_attributes.assert_not_called()
 
     @patch("backend.routes.sqs.get_client")
     def test_update_redrive_policy_half_clear_is_rejected(self, mock_get_client):
