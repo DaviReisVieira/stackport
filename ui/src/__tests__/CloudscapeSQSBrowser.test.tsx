@@ -102,7 +102,16 @@ function mockFetchByUrl() {
         receiveMessageWaitTime: 10,
         contentBasedDeduplication: false,
       }
-    } else if (url.includes('/api/sqs/queues') && method === 'POST') {
+    } else if (url.includes('/api/sqs/queues/events.fifo')) {
+      payload = {
+        ...queuesPayload.queues[1],
+        arn: 'arn:aws:sqs:us-east-1:000000000000:events.fifo',
+        maximumMessageSize: 262144,
+        receiveMessageWaitTime: 10,
+        contentBasedDeduplication: true,
+      }
+      
+      } else if (url.includes('/api/sqs/queues') && method === 'POST') {
       payload = { queueName: 'new-queue', queueUrl: 'http://x/new-queue', queueArn: 'arn:x' }
     } else if (url.includes('/api/sqs/queues')) {
       payload = queuesPayload
@@ -210,9 +219,33 @@ describe('CloudscapeSQSBrowser (via registry dispatch)', () => {
       maximumMessageSize: 262144,
       receiveMessageWaitTime: 10,
     })
-  })
 
-  it('polls messages and batch-deletes the selection in the detail view', async () => {
+    // orders never had a DLQ, so saving its settings must not touch the redrive route
+    await waitFor(() => expect(screen.queryByText('Edit orders')).not.toBeInTheDocument())
+    expect(fetchMock.mock.calls.find(([url]) => String(url).includes('/redrive-policy'))).toBeUndefined()
+})
+
+it('clears the DLQ from Edit settings by sending explicit nulls', async () => {
+    renderSQS()
+    fireEvent.click(await screen.findByRole('link', { name: 'events.fifo' }))
+    expect(await screen.findByText('arn:aws:sqs:us-east-1:000000000000:events.fifo')).toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+
+    const dlqCheckbox = await screen.findByRole('checkbox', { name: 'Enable dead-letter queue' })
+    expect(dlqCheckbox).toBeChecked()
+    fireEvent.click(dlqCheckbox)
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    const findRedrive = () =>
+      fetchMock.mock.calls.find(
+        ([url, init]) => String(url).includes('/redrive-policy') && (init as RequestInit)?.method === 'PUT',
+      )
+    await waitFor(() => expect(findRedrive()).toBeTruthy())
+    const body = JSON.parse((findRedrive()![1] as RequestInit).body as string)
+    expect(body).toEqual({ deadLetterTargetArn: null, maxReceiveCount: null })
+   })
+
+it('polls messages and batch-deletes the selection in the detail view', async () => {
     renderSQS()
     fireEvent.click(await screen.findByRole('link', { name: 'orders' }))
     fireEvent.click(await screen.findByText('Poll for messages'))
