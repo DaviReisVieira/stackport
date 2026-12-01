@@ -20,7 +20,7 @@ class RedrivePolicy(SQSRequest):
     """Redrive policy referencing an existing dead-letter queue."""
 
     dead_letter_target_arn: str = Field(alias="deadLetterTargetArn")
-    max_receive_count: int = Field(alias="maxReceiveCount", ge=1)
+    max_receive_count: int = Field(alias="maxReceiveCount", ge=1, le=1000)
 
 
 class CreateQueueRequest(SQSRequest):
@@ -33,7 +33,7 @@ class CreateQueueRequest(SQSRequest):
     maximum_message_size: int | None = Field(None, alias="maximumMessageSize")
     receive_message_wait_time: int | None = Field(None, alias="receiveMessageWaitTime", ge=0, le=20)
     dlq_enabled: bool = Field(False, alias="dlqEnabled")
-    max_receive_count: int = Field(5, alias="maxReceiveCount", ge=1)
+    max_receive_count: int = Field(5, alias="maxReceiveCount", ge=1, le=1000)
     redrive_policy: RedrivePolicy | None = Field(None, alias="redrivePolicy")
     kms_master_key_id: str | None = Field(None, alias="kmsMasterKeyId")
     sqs_managed_sse_enabled: bool = Field(True, alias="sqsManagedSseEnabled")
@@ -90,13 +90,14 @@ class UpdateAttributesRequest(SQSRequest):
 class UpdateRedrivePolicyRequest(SQSRequest):
     """Set a redrive policy, or clear it by sending both fields as null.
 
-    SQS removes the policy when ``RedrivePolicy`` is set to an empty string,
-    so both fields null means "clear" while either field on its own is a
-    mistake, not a half-applied update.
+        Both fields are required: a body that leaves them out (``{}``) is a
+    mistake, not a clear. SQS removes the policy when ``RedrivePolicy`` is
+    set to an empty string, so both fields null means "clear" while either
+    field on its own is a mistake, not a half-applied update.
     """
 
-    dead_letter_target_arn: str | None = Field(default=None, alias="deadLetterTargetArn", min_length=1)
-    max_receive_count: int | None = Field(default=None, alias="maxReceiveCount", ge=1)
+    dead_letter_target_arn: str | None = Field(alias="deadLetterTargetArn", min_length=1)
+    max_receive_count: int | None = Field(alias="maxReceiveCount", ge=1, le=1000)
 
     @model_validator(mode="after")
     def _all_or_nothing(self) -> "UpdateRedrivePolicyRequest":
