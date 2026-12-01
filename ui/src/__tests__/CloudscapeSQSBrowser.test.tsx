@@ -110,8 +110,7 @@ function mockFetchByUrl() {
         receiveMessageWaitTime: 10,
         contentBasedDeduplication: true,
       }
-      
-      } else if (url.includes('/api/sqs/queues') && method === 'POST') {
+        } else if (url.includes('/api/sqs/queues') && method === 'POST') {
       payload = { queueName: 'new-queue', queueUrl: 'http://x/new-queue', queueArn: 'arn:x' }
     } else if (url.includes('/api/sqs/queues')) {
       payload = queuesPayload
