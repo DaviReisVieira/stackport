@@ -104,7 +104,7 @@ function CreateQueueModal({ onClose, onDone }: { onClose: () => void; onDone: ()
   const [visibility, setVisibility] = useState('30')
   const [retention, setRetention] = useState('345600')
   const [delay, setDelay] = useState('0')
-  const [maxSize, setMaxSize] = useState('262144')
+  const [maxSize, setMaxSize] = useState('1048576')
   const [receiveWait, setReceiveWait] = useState('0')
   const [dlqEnabled, setDlqEnabled] = useState(false)
   const [maxReceiveCount, setMaxReceiveCount] = useState('5')
@@ -179,7 +179,7 @@ function CreateQueueModal({ onClose, onDone }: { onClose: () => void; onDone: ()
           </FormField>
           <ExpandableSection headerText="Advanced settings">
             <SpaceBetween size="m">
-              <FormField label="Maximum message size (bytes)" description="1024-262144. Default: 262144">
+              <FormField label="Maximum message size (bytes)" description="1024-1048576. Default: 1048576">
                 <Input type="number" value={maxSize} onChange={({ detail }) => setMaxSize(detail.value)} />
               </FormField>
               <FormField label="Receive message wait time (seconds)" description="0-20. Long polling when greater than 0">

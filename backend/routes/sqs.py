@@ -264,7 +264,7 @@ def get_queue_detail(queue_name: str, ep: EndpointInfo = Depends(get_endpoint_in
             ),
             "visibilityTimeout": int(attrs.get("VisibilityTimeout", 30)),
             "messageRetentionPeriod": int(attrs.get("MessageRetentionPeriod", 345600)),
-            "maximumMessageSize": int(attrs.get("MaximumMessageSize", 262144)),
+            "maximumMessageSize": int(attrs.get("MaximumMessageSize", 1048576)),
             "delaySeconds": int(attrs.get("DelaySeconds", 0)),
             "receiveMessageWaitTime": int(attrs.get("ReceiveMessageWaitTimeSeconds", 0)),
             "redrivePolicy": _parse_redrive_policy(attrs.get("RedrivePolicy")),

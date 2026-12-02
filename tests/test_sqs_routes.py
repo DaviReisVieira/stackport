@@ -148,6 +148,22 @@ class TestGetQueueDetail:
         assert data["tags"] == {"team": "backend"}
 
     @patch("backend.routes.sqs.get_client")
+    def test_get_queue_detail_default_max_message_size(self, mock_get_client):
+        mock_sqs = MagicMock()
+        mock_get_client.return_value = mock_sqs
+        mock_sqs.get_queue_url.return_value = {"QueueUrl": QUEUE_URL}
+        mock_sqs.get_queue_attributes.return_value = {
+            "Attributes": {
+                "QueueArn": "arn:aws:sqs:us-east-1:000:test-queue",
+            }
+        }
+        mock_sqs.list_queue_tags.return_value = {"Tags": {}}
+
+        resp = client.get("/api/sqs/queues/test-queue")
+        assert resp.status_code == 200
+        assert resp.json()["maximumMessageSize"] == 1048576
+
+    @patch("backend.routes.sqs.get_client")
     def test_get_queue_not_found(self, mock_get_client):
         mock_sqs = MagicMock()
         mock_get_client.return_value = mock_sqs
