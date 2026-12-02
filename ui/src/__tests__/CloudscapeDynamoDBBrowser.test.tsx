@@ -268,14 +268,34 @@ describe('CloudscapeDynamoDBBrowser (via registry dispatch)', () => {
   it('opens an existing item as plain JSON and shows exact DynamoDB JSON on switch', async () => {
     renderDynamo()
     fireEvent.click(await screen.findByRole('link', { name: 'learners' }))
+    await screen.findByText('Grace')
+    fireEvent.click(screen.getAllByText('Edit')[1])
+
+    const getTextarea = () =>
+      screen.getAllByRole('textbox').find((el) => el.tagName === 'TEXTAREA') as HTMLTextAreaElement
+    await waitFor(() => expect(JSON.parse(getTextarea().value)).toEqual({ id: '2', name: 'Grace', score: 98 }))
+
+    fireEvent.click(screen.getByText('DynamoDB JSON'))
+    await waitFor(() =>
+      expect(JSON.parse(getTextarea().value)).toEqual({
+        id: { S: '2' },
+        name: { S: 'Grace' },
+        score: { N: '98' },
+      }),
+    )
+
+    fireEvent.click(screen.getByText('Plain JSON'))
+    await waitFor(() => expect(JSON.parse(getTextarea().value)).toEqual({ id: '2', name: 'Grace', score: 98 }))
+  })
+
+  it('opens an item with a set in DynamoDB JSON and says why', async () => {
+    renderDynamo()
+    fireEvent.click(await screen.findByRole('link', { name: 'learners' }))
     await screen.findByText('Ada')
     fireEvent.click(screen.getAllByText('Edit')[0])
 
     const getTextarea = () =>
       screen.getAllByRole('textbox').find((el) => el.tagName === 'TEXTAREA') as HTMLTextAreaElement
-    await waitFor(() => expect(JSON.parse(getTextarea().value)).toEqual({ id: '1', name: 'Ada', score: 95, tags: ['a', 'b'] }))
-
-    fireEvent.click(screen.getByText('DynamoDB JSON'))
     await waitFor(() =>
       expect(JSON.parse(getTextarea().value)).toEqual({
         id: { S: '1' },
@@ -284,9 +304,49 @@ describe('CloudscapeDynamoDBBrowser (via registry dispatch)', () => {
         tags: { SS: ['a', 'b'] },
       }),
     )
+    expect(screen.getByText(/Showing DynamoDB JSON/)).toBeInTheDocument()
 
     fireEvent.click(screen.getByText('Plain JSON'))
     await waitFor(() => expect(JSON.parse(getTextarea().value)).toEqual({ id: '1', name: 'Ada', score: 95, tags: ['a', 'b'] }))
+    expect(screen.queryByText(/Showing DynamoDB JSON/)).not.toBeInTheDocument()
+    expect(screen.getByText(/will store sets as lists/)).toBeInTheDocument()
+  })
+
+  it('saves an item with a set, binary and a big number exactly as it was', async () => {
+    const typedItem = {
+      key: { S: 'Hello' },
+      tags: { SS: ['a', 'b'] },
+      bin: { B: 'aGVsbG8=' },
+      big: { N: '12345678901234567890' },
+    }
+    const answer = globalThis.fetch
+    fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/items?') && (init?.method ?? 'GET') === 'GET'
+        ? Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ ...scanPayload, items: [typedItem], count: 1, scanned_count: 1 }),
+          } as Response)
+        : answer(input, init),
+    )
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    renderDynamo()
+    fireEvent.click(await screen.findByRole('link', { name: 'learners' }))
+    await screen.findByText('Hello')
+    fireEvent.click(screen.getByText('Edit'))
+
+    const textarea = (await screen.findAllByRole('textbox')).find((el) => el.tagName === 'TEXTAREA') as HTMLTextAreaElement
+    expect(JSON.parse(textarea.value)).toEqual(typedItem)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save item' }))
+    await waitFor(() => {
+      const putCall = fetchMock.mock.calls.find(
+        ([url, init]) => String(url).includes('/items?') && (init as RequestInit)?.method === 'PUT',
+      )
+      expect(putCall).toBeTruthy()
+      const body = JSON.parse((putCall![1] as RequestInit).body as string)
+      expect(body).toEqual({ item: typedItem, item_format: 'dynamodb' })
+    })
   })
 
   it('saves an edited item without double-encoding it', async () => {

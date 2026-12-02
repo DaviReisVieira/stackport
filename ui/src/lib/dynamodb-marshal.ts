@@ -104,8 +104,8 @@ export function countUnprocessed(resp: DynamoDBWriteResponse, table: string): nu
  *
  * Plain JSON has no representation for DynamoDB sets (`SS`, `NS`, `BS`) or binary
  * (`B`) — they get flattened to plain arrays/strings and lose their type on save.
- * Large integers (`N`) outside JavaScript's safe integer range also lose precision
- * the moment they're parsed into a JS `number`.
+ * Numbers (`N`) that aren't safe integers (decimals, or integers past 2^53) can also
+ * lose precision the moment they're parsed into a JS `number`.
  *
  * @param item - The DynamoDB-typed item to check (as returned by the API).
  * @returns `true` if the item has at least one unsafe attribute, anywhere in its
@@ -129,8 +129,8 @@ function attrHasUnsafeType(v: unknown): boolean {
   const o = v as Record<string, unknown>
   if ('SS' in o || 'NS' in o || 'BS' in o || 'B' in o) return true
   if ('N' in o) {
-    const n = Number(o.N)
-    return Number.isInteger(n) && !Number.isSafeInteger(n)
+    const n = String(o.N)
+    return !/^[+-]?\d+$/.test(n) || !Number.isSafeInteger(Number(n))
   }
   if ('L' in o && Array.isArray((o as { L: unknown[] }).L)) {
     return (o as { L: unknown[] }).L.some(attrHasUnsafeType)
