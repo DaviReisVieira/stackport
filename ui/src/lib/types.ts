@@ -1,3 +1,77 @@
+/** What went wrong talking to an endpoint, in terms of what fixes it (backend/aws_errors.py). */
+export type ErrorKind = 'not_implemented' | 'credentials' | 'forbidden' | 'tls' | 'unreachable' | 'other'
+
+/** A failure the backend classified. `message` is a sentence; `cause` is the original error text. */
+export interface ClassifiedError {
+  kind: ErrorKind
+  message: string
+  hint?: string
+  code?: string
+  operation?: string
+  cause?: string
+}
+
+/** Where StackPort's credentials for an endpoint come from (backend/connection.py). */
+export type CredentialsSource =
+  | 'endpoint-profile'
+  | 'endpoint-keys'
+  | 'aws-emulator'
+  | 'environment'
+  | 'placeholder'
+  | 'default-chain'
+
+/** Which certificates StackPort trusts for an endpoint (backend/connection.py). */
+export type TlsTrustSource = 'endpoint' | 'disabled' | 'aws-emulator' | 'environment' | 'system'
+
+/** How StackPort connects to an endpoint. Never contains key material. */
+export interface ConnectionDescription {
+  credentials_source: CredentialsSource
+  tls_trust_source: TlsTrustSource
+  /** CA bundle in use, with `~` for the home directory, or null for the system store. */
+  ca_bundle: string | null
+  /** AWS Emulator's files folder for this endpoint, when StackPort found one. */
+  aws_emulator_dir: string | null
+  /**
+   * Where StackPort looks for AWS Emulator's files for this endpoint, found or not
+   * (null when the URL can't be an AWS Emulator, or the lookup is turned off).
+   */
+  aws_emulator_lookup_dir?: string | null
+}
+
+/** Something an emulator refuses that AWS would accept (backend/emulator_profiles.py). */
+export interface EmulatorLimit {
+  /** The service it concerns ('s3', 'lambda'), or null when it applies to every request. */
+  service: string | null
+  /** A sentence naming the emulator. */
+  text: string
+}
+
+/** What StackPort knows about an emulator beyond its name. */
+export interface EmulatorProfile {
+  docs_url: string
+  /** The emulator can wipe its state with one request, which StackPort sends for it. */
+  reset: boolean
+  limits: EmulatorLimit[]
+}
+
+/** The emulator StackPort recognised behind an endpoint. */
+export interface EmulatorInfo {
+  id: string
+  name: string
+  version?: string | null
+  /** False when the emulator was only identified with certificate checks off. */
+  tls_trusted?: boolean
+  /** Null for an emulator this version of StackPort has no profile for. */
+  profile?: EmulatorProfile | null
+}
+
+/** The answer to resetting the emulator behind a saved endpoint. */
+export interface EmulatorResetResponse {
+  name: string
+  url: string
+  emulator: { id: string; name: string }
+}
+
 export interface HealthResponse {
   status: string
   version: string
@@ -8,6 +82,8 @@ export interface HealthResponse {
   connection_type: 'local' | 'aws'
   writes_enabled: boolean
   learn_enabled?: boolean
+  connection?: ConnectionDescription | null
+  emulator?: EmulatorInfo | null
 }
 
 export type AuthType = 'default' | 'profile' | 'credentials'
@@ -21,21 +97,67 @@ export interface Endpoint {
   region: string
   source: 'env' | 'user'
   auth_type: AuthType
+  tls_verify: boolean
+  ca_bundle: string | null
 }
 
 export interface EndpointsResponse {
   endpoints: Endpoint[]
 }
 
+/** Auth and TLS settings sent when adding, updating, or testing an endpoint. */
+export interface EndpointConnectionSettings {
+  auth_type?: AuthType
+  auth_profile?: string | null
+  auth_access_key_id?: string | null
+  auth_secret_access_key?: string | null
+  /** False turns certificate verification off. Omit to keep the current value. */
+  tls_verify?: boolean
+  /** PEM CA bundle path on the machine that runs StackPort; null clears it. */
+  ca_bundle?: string | null
+}
+
+/** Result of testing an endpoint, saved or not. */
+export interface ConnectionCheck {
+  url: string | null
+  health: 'healthy' | 'unhealthy'
+  /** A sentence describing the failure, or null when healthy. */
+  error: string | null
+  error_detail: ClassifiedError | null
+  /** Null only when StackPort couldn't work out how to connect at all. */
+  connection: ConnectionDescription | null
+  emulator?: EmulatorInfo | null
+}
+
+export interface SavedEndpoint {
+  name: string
+  url: string | null
+  source: string
+  region: string
+  auth_type: string
+  tls_verify: boolean
+  ca_bundle: string | null
+}
+
 export interface ServiceStats {
-  status: 'available' | 'unavailable'
+  /**
+   * `unsupported`: every list call returned NotImplemented (the endpoint lacks the service).
+   * `unavailable`: every list call failed for another reason, described in `error`.
+   */
+  status: 'available' | 'unavailable' | 'unsupported'
   resources: Record<string, number>
+  /** Why the service is unsupported or unavailable. */
+  error?: ClassifiedError
+  /** Resource types that failed while others worked (they count 0). */
+  errors?: Record<string, ClassifiedError>
 }
 
 export interface StatsResponse {
   services: Record<string, ServiceStats>
   total_resources: number
   uptime_seconds: number
+  /** An endpoint-wide failure (credentials, TLS, unreachable) when no service answered. */
+  problem?: ClassifiedError | null
 }
 
 export interface ResourceItem {
@@ -70,7 +192,8 @@ export interface S3File {
   key: string
   name: string
   size: number
-  content_type: string
+  /** Always null: listing objects doesn't return their type, `S3ObjectDetail` has it. */
+  content_type: null
   etag: string
   last_modified: string
 }
@@ -155,6 +278,12 @@ export interface DynamoDBTableDetail {
 
 export interface DynamoDBItem {
   [key: string]: unknown
+}
+
+/** Every item counted with a scan, unlike the approximate `item_count` of a table. */
+export interface DynamoDBItemCount {
+  table: string
+  count: number
 }
 
 export interface DynamoDBScanResponse {
@@ -349,6 +478,7 @@ export interface SQSQueue {
 export interface SQSQueueDetail extends SQSQueue {
   arn: string
   maximumMessageSize: number
+  receiveMessageWaitTime: number
   contentBasedDeduplication: boolean
 }
 
@@ -1174,6 +1304,38 @@ export interface SNSTopicDetail extends SNSTopic {
   subscriptions: SNSSubscription[]
 }
 
+// --- Bedrock ---
+
+export interface BedrockModel {
+  modelId: string
+  modelName: string
+  providerName: string
+  inputModalities: string[]
+  outputModalities: string[]
+}
+
+export interface BedrockModelsResponse {
+  models: BedrockModel[]
+}
+
+export interface BedrockConverseRequest {
+  modelId: string
+  prompt: string
+  system?: string
+  maxTokens?: number
+  temperature?: number
+  topP?: number
+}
+
+export interface BedrockConverseResponse {
+  modelId: string
+  text: string
+  stopReason: string | null
+  usage: { inputTokens: number; outputTokens: number; totalTokens: number }
+  latencyMs: number | null
+  roundTripMs: number
+}
+
 // --- Learn ---
 
 export interface LearnStepCommands {
@@ -1265,6 +1427,13 @@ export type LearnCompleted = Record<string, string[]>
 /** lessonId -> variable name -> value */
 export type LearnVariables = Record<string, Record<string, string>>
 
+/** Shell setup the CLI needs for this endpoint's emulator, beyond --endpoint-url. */
+export interface LearnCliSetup {
+  emulator: string
+  script: string
+  note: string | null
+}
+
 export interface LearnTrailResponse {
   trail: LearnTrail
   completed: LearnCompleted
@@ -1281,4 +1450,434 @@ export interface LearnVerifyResponse extends LearnProgressResponse {
   passed: boolean
   verifyStatus: 'ok' | 'service_unreachable' | 'error'
   message: string
+}
+
+export interface KMSKey {
+  status: string
+  creationDate: string
+  keySpec: string
+  keyUsage: string
+  keyID: string
+  keyArn: string
+}
+
+export type Tag = {
+  TagKey: string;
+  TagValue: string;
+};
+
+export interface KMSKeyDetail {
+  status: string
+  expiresAt?: string
+  origin: string
+  description?: string
+  tags: Tag[] | []
+  rotationStatus: {
+    keyRotationEnabled: boolean
+    rotationPeriodInDays?: number
+    nextRotationDate?: string
+    onDemandRotationStartDate?: string
+  }
+}
+
+export interface KMSKeyGrant {
+  grantID: string
+  grantee: string
+  operations: string[]
+  creationDate: string
+}
+
+export interface KMSKeyAlias {
+  aliasName: string
+  aliasArn: string
+  creationDate?: string
+}
+
+// --- API Explorer ---
+
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
+export type JsonObject = { [key: string]: JsonValue }
+
+export type ExplorerAccess = 'read' | 'write'
+
+export interface ExplorerServiceSummary {
+  name: string
+  fullName: string | null
+}
+
+export interface ExplorerServicesResponse {
+  botocoreVersion: string
+  services: ExplorerServiceSummary[]
+}
+
+export interface ExplorerOperationSummary {
+  name: string
+  summary: string
+  access: ExplorerAccess
+  paginated: boolean
+  deprecated: boolean
+  streaming: boolean
+  eventStream: boolean
+}
+
+export interface ExplorerService {
+  name: string
+  fullName: string | null
+  apiVersion: string
+  protocol: string
+  documentation: string
+  operations: ExplorerOperationSummary[]
+}
+
+export interface ExplorerMember {
+  name: string
+  shape: string
+  documentation?: string
+  idempotencyToken?: boolean
+}
+
+interface ExplorerShapeBase {
+  min?: number
+  max?: number
+  pattern?: string
+  sensitive?: boolean
+}
+
+/** One shape of an operation's input. Members, list items and map entries name other shapes in the same graph. */
+export type ExplorerShape = ExplorerShapeBase &
+  (
+    | { type: 'structure'; required: string[]; members: ExplorerMember[]; union?: boolean }
+    | { type: 'list'; member: string }
+    | { type: 'map'; key: string; value: string }
+    | { type: 'string'; enum?: string[] }
+    | { type: 'blob'; streaming?: boolean }
+    | { type: 'integer' | 'long' | 'float' | 'double' | 'boolean' | 'timestamp' | 'document' }
+  )
+
+export interface ExplorerShapeGraph {
+  root: string
+  shapes: Record<string, ExplorerShape>
+}
+
+export interface ExplorerOperation {
+  service: string
+  name: string
+  documentation: string
+  access: ExplorerAccess
+  deprecated: boolean
+  methodName: string
+  cliCommand: string
+  /** The AWS CLI option for each top-level input member, such as `--queue-name` */
+  cliOptions: Record<string, string>
+  pagination: { inputTokens: string[]; limitKey: string | null; resultKeys: string[] } | null
+  streamingInput: boolean
+  streamingOutput: boolean
+  eventStreamInput: boolean
+  eventStreamOutput: boolean
+  input: ExplorerShapeGraph | null
+}
+
+export interface ExplorerRunRequest {
+  params: JsonObject
+  paginate: boolean
+  maxPages: number
+}
+
+export interface ExplorerResponse {
+  /** null when the response was too large to show */
+  body: JsonObject | null
+  metadata: {
+    httpStatusCode: number | null
+    requestId: string | null
+    retryAttempts: number | null
+  }
+}
+
+export interface ExplorerRunResponse {
+  /** One per call: more than one when pages were followed */
+  responses: ExplorerResponse[]
+  durationMs: number
+  /** The parameters that continue where this run stopped, when there's more */
+  nextToken: JsonObject | null
+  notices: string[]
+}
+
+// --- Activity (CloudTrail LookupEvents) ---
+
+/** What CloudTrail's LookupEvents filters on. A lookup takes one of them, not a combination. */
+export type LookupAttributeKey =
+  | 'EventId'
+  | 'EventName'
+  | 'ReadOnly'
+  | 'Username'
+  | 'ResourceType'
+  | 'ResourceName'
+  | 'EventSource'
+  | 'AccessKeyId'
+
+export interface ActivityLookup {
+  attribute: LookupAttributeKey
+  value: string
+}
+
+export interface ActivityQuery {
+  startTime: string
+  /** null: up to now */
+  endTime: string | null
+  lookup: ActivityLookup | null
+  nextToken?: string
+}
+
+export interface ActivityResource {
+  type: string | null
+  name: string | null
+}
+
+export interface ActivityEvent {
+  eventId: string
+  eventName: string
+  eventSource: string
+  eventTime: string | null
+  username: string | null
+  accessKeyId: string | null
+  readOnly: boolean | null
+  resources: ActivityResource[]
+  errorCode: string | null
+  errorMessage: string | null
+  sourceIpAddress: string | null
+  userAgent: string | null
+  awsRegion: string | null
+  /** CloudTrailEvent, parsed */
+  record: JsonObject | null
+  /** CloudTrailEvent as the endpoint sent it, when it isn't a JSON object */
+  rawRecord: string | null
+}
+
+export interface ActivityPage {
+  events: ActivityEvent[]
+  nextToken: string | null
+  /** The window the lookup used: the next page asks for the same one */
+  startTime: string
+  endTime: string | null
+}
+
+// --- Try it ---
+
+export type TryItMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS'
+
+export interface TryItNameValue {
+  name: string
+  value: string
+}
+
+/** One request to a stage or function URL. Where it goes is worked out by the backend. */
+export interface TryItRequest {
+  method: TryItMethod
+  /** Below the stage or function URL, as written in a URL */
+  path: string
+  query: TryItNameValue[]
+  headers: TryItNameValue[]
+  body: string | null
+  /** Required on AWS: the person agreed to call a real resource */
+  confirmed: boolean
+}
+
+export interface TryItResponse {
+  request: { method: TryItMethod; url: string; headers: [string, string][] }
+  status: number
+  reason: string
+  headers: [string, string][]
+  /** The body when it is UTF-8 text; otherwise `bodyBase64` holds it */
+  bodyText: string | null
+  bodyBase64: string | null
+  bodyBytes: number
+  /** Only the beginning of a long body was read */
+  truncated: boolean
+  durationMs: number
+  notices: string[]
+}
+
+/** A stage, and where Try it sends its requests (null when it can't) */
+export interface TryItStageTarget {
+  stage: string
+  url: string | null
+}
+
+export interface TryItFunctionUrlTarget {
+  /** The alias the URL belongs to, null for the function itself */
+  qualifier: string | null
+  /** As the endpoint returned it */
+  functionUrl: string
+  authType: string | null
+  url: string | null
+}
+
+export interface TryItTargets<T> {
+  realAws: boolean
+  /** Why the targets have no address, said plainly */
+  problem: string | null
+  targets: T[]
+}
+
+/** What a request is sent to */
+export type TryItTarget =
+  | { kind: 'rest-stage' | 'http-stage'; apiId: string; stage: string }
+  | { kind: 'function-url'; functionName: string; qualifier: string | null }
+
+// --- Connection details ---
+
+export interface ConnectionSnippet {
+  label: string
+  text: string
+}
+
+/** One way to connect: the address to use from this machine, and commands to copy. */
+export interface ResourceConnection {
+  label: string
+  /** host:port, a broker list or a URL */
+  address: string
+  /** What the endpoint returned, when StackPort adjusted it */
+  returned: string | null
+  snippets: ConnectionSnippet[]
+}
+
+export interface ConnectionDetailsResponse {
+  connections: ResourceConnection[]
+  /** Why there is nothing to connect to yet */
+  problem: string | null
+  notes: string[]
+  /** Shell setup the commands need first (AWS Emulator's keys and certificate) */
+  cliSetup: LearnCliSetup | null
+}
+
+export interface CognitoUserPool {
+  id: string
+  name: string
+  /** From describe_user_pool; null when the emulator omits it or the call fails. */
+  estimatedNumberOfUsers?: number | null
+  creationDate?: string | null
+  lastModifiedDate?: string | null
+}
+
+export interface CognitoSchemaAttribute {
+  Name?: string
+  AttributeDataType?: string
+  Required?: boolean
+  Mutable?: boolean
+  DeveloperOnlyAttribute?: boolean
+}
+
+export interface CognitoPasswordPolicy {
+  MinimumLength?: number
+  RequireUppercase?: boolean
+  RequireLowercase?: boolean
+  RequireNumbers?: boolean
+  RequireSymbols?: boolean
+  TemporaryPasswordValidityDays?: number
+}
+
+/** Raw describe_user_pool UserPool. EstimatedNumberOfUsers may be missing on emulators. */
+export interface CognitoUserPoolDetail {
+  Id: string
+  Name: string
+  Status?: string
+  CreationDate?: string
+  LastModifiedDate?: string
+  EstimatedNumberOfUsers?: number
+  MfaConfiguration?: string
+  Policies?: { PasswordPolicy?: CognitoPasswordPolicy }
+  SchemaAttributes?: CognitoSchemaAttribute[]
+  UserPoolTags?: Record<string, string>
+  LambdaConfig?: Record<string, string | Record<string, string>>
+}
+
+export interface CognitoUser {
+  username: string
+  status?: string | null
+  enabled?: boolean | null
+  created?: string | null
+  modified?: string | null
+  attributes: Record<string, string>
+}
+
+export interface CognitoUserDetail extends CognitoUser {
+  /** Null when the groups could not be listed. */
+  groups: string[] | null
+}
+
+export interface CognitoGroup {
+  name: string
+  description?: string | null
+  precedence?: number | null
+  roleArn?: string | null
+}
+
+export interface CognitoGroupMember {
+  username: string
+  status?: string | null
+  enabled?: boolean | null
+  email?: string | null
+}
+
+export interface CognitoGroupDetail extends CognitoGroup {
+  created?: string | null
+  modified?: string | null
+  members: CognitoGroupMember[] | null
+}
+
+export interface CognitoUserPoolClient {
+  clientId: string
+  clientName?: string | null
+  detailsAvailable: boolean
+  hasSecret: boolean | null
+  explicitAuthFlows: string[]
+  allowedOAuthFlows: string[]
+  callbackURLs: string[]
+  tokenValidity: {
+    accessToken?: number | null
+    idToken?: number | null
+    refreshToken?: number | null
+    units?: { AccessToken?: string; IdToken?: string; RefreshToken?: string } | null
+  }
+}
+
+export interface CognitoIdentityPool {
+  id: string
+  name: string
+}
+
+export interface CognitoIdentityProvider {
+  ProviderName?: string
+  ClientId?: string
+  ServerSideTokenCheck?: boolean
+}
+
+export interface CognitoMappingRule {
+  Claim?: string
+  MatchType?: string
+  Value?: string
+  RoleARN?: string
+}
+
+export interface CognitoRoleMapping {
+  Type?: string
+  AmbiguousRoleResolution?: string
+  RulesConfiguration?: { Rules?: CognitoMappingRule[] }
+}
+
+/** Raw describe_identity_pool response minus ResponseMetadata, plus get_identity_pool_roles output. */
+export interface CognitoIdentityPoolDetail {
+  IdentityPoolId: string
+  IdentityPoolName: string
+  AllowUnauthenticatedIdentities?: boolean
+  AllowClassicFlow?: boolean
+  CognitoIdentityProviders?: CognitoIdentityProvider[]
+  SupportedLoginProviders?: Record<string, string>
+  DeveloperProviderName?: string
+  OpenIdConnectProviderARNs?: string[]
+  SamlProviderARNs?: string[]
+  /** Null when get_identity_pool_roles fails (some emulators lack it). */
+  roles: ({ authenticated?: string; unauthenticated?: string } & Record<string, string>) | null
+  /** Raw RoleMappings keyed by provider. Empty when none, null when get_identity_pool_roles fails. */
+  roleMappings: Record<string, CognitoRoleMapping> | null
 }

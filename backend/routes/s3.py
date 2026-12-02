@@ -3,12 +3,13 @@ import mimetypes
 import os
 from typing import Annotated
 
+from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
 from backend.aws_client import get_client
 from backend.cache import cache
 from backend.config import AWS_REGION, S3_MAX_UPLOAD_BYTES, is_local_endpoint
+from backend.downloads import RELAY_CHUNK_BYTES, RelayResponse, attachment
 from backend.routes.common import EndpointInfo, get_endpoint_info
 from backend.schemas.s3 import (
     CreateBucketBody,
@@ -24,6 +25,23 @@ from backend.schemas.s3 import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# Uploads of this size or more go up as a multipart upload in parts of this
+# size; smaller ones in a single PutObject. Every S3 implementation accepts it:
+# AWS's smallest part is 5 MiB, and some emulators refuse a request body over
+# 16 MiB (AWS Emulator answers 413 Content Too Large).
+S3_UPLOAD_PART_BYTES = 8 * 1024 * 1024
+
+# Parts go up one at a time, in the request's own thread: an upload holds one
+# part in memory, and leaves the endpoint's connection pool to other requests.
+# "classic" keeps the transfer on the boto3 client StackPort configured for the
+# endpoint, never the CRT client boto3 may pick on some EC2 instance types.
+_UPLOAD_TRANSFER = TransferConfig(
+    multipart_threshold=S3_UPLOAD_PART_BYTES,
+    multipart_chunksize=S3_UPLOAD_PART_BYTES,
+    use_threads=False,
+    preferred_transfer_client="classic",
+)
 
 
 def _is_s3_not_found(err: ClientError) -> bool:
@@ -72,26 +90,25 @@ def s3_upload_config():
     return {"max_upload_bytes": S3_MAX_UPLOAD_BYTES}
 
 
-def _get_bucket_stats(bucket_name: str, endpoint_url: str | None) -> tuple[int, int]:
+def _get_bucket_stats(bucket_name: str, ep: EndpointInfo) -> tuple[int, int]:
     """Return (object_count, total_size_bytes) for a bucket. Cached 30s.
 
     On real AWS this enumerates every object, which can be very slow for large
     buckets.  Only perform the full scan when targeting a local emulator.
     """
-    if not is_local_endpoint(endpoint_url):
+    if not is_local_endpoint(ep.url):
         return (0, 0)
 
-    cache_key = f"{endpoint_url}:s3:bucket_stats:{bucket_name}"
+    cache_key = f"{ep.url}:s3:bucket_stats:{bucket_name}"
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
 
-    s3 = get_client("s3", endpoint_url)
-    paginator = s3.get_paginator("list_objects_v2")
     obj_count = 0
     total_size = 0
 
     try:
+        paginator = get_client("s3", **ep.client_kwargs()).get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=bucket_name):
             for obj in page.get("Contents", []):
                 obj_count += 1
@@ -155,7 +172,7 @@ def list_buckets(ep: EndpointInfo = Depends(get_endpoint_info)):
 
     for b in response.get("Buckets", []):
         name = b["Name"]
-        obj_count, total_size = _get_bucket_stats(name, ep.url)
+        obj_count, total_size = _get_bucket_stats(name, ep)
 
         versioning = "Disabled"
         encryption = "Disabled"
@@ -226,7 +243,8 @@ def list_objects(
                     "key": key,
                     "name": file_name,
                     "size": obj["Size"],
-                    "content_type": "application/octet-stream",
+                    # ListObjectsV2 doesn't return it; the object's detail (HeadObject) does.
+                    "content_type": None,
                     "etag": obj["ETag"].strip('"'),
                     "last_modified": obj["LastModified"].isoformat(),
                 }
@@ -305,30 +323,41 @@ def upload_object(
     file: UploadFile = File(..., description="File to upload"),
     ep: EndpointInfo = Depends(get_endpoint_info),
 ):
+    """Upload a file: in one PutObject, or in parts of S3_UPLOAD_PART_BYTES once it is that large.
+
+    A multipart upload that fails is aborted, so its parts don't linger (an
+    emulator may count them against the bucket's limits), and the endpoint's
+    error reaches the client as it is.
+    """
     filename = file.filename or "object"
     object_key = _compose_object_key(prefix, filename)
 
-    body = file.file.read(S3_MAX_UPLOAD_BYTES + 1)
-    if len(body) > S3_MAX_UPLOAD_BYTES:
+    # The request body is already spooled to a temporary file.
+    upload = file.file
+    upload.seek(0, os.SEEK_END)
+    size = upload.tell()
+    if size > S3_MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
             detail=f"File exceeds maximum size of {S3_MAX_UPLOAD_BYTES} bytes",
         )
+    upload.seek(0)
 
     content_type = _resolve_upload_content_type(filename, file.content_type)
 
     s3 = get_client("s3", **ep.client_kwargs())
-    s3.put_object(
-        Bucket=name,
-        Key=object_key,
-        Body=body,
-        ContentType=content_type,
+    s3.upload_fileobj(
+        upload,
+        name,
+        object_key,
+        ExtraArgs={"ContentType": content_type},
+        Config=_UPLOAD_TRANSFER,
     )
     _invalidate_bucket_stats(name, ep.url)
     return {
         "bucket": name,
         "key": object_key,
-        "size": len(body),
+        "size": size,
         "content_type": content_type,
     }
 
@@ -358,11 +387,16 @@ def get_object_detail(
             if _is_s3_not_found(e):
                 raise HTTPException(status_code=404, detail="Object not found") from e
             raise
-        filename = key.rsplit("/", 1)[-1] or key
-        return StreamingResponse(
-            resp["Body"],
+        body = resp["Body"]
+        headers = {"Content-Disposition": attachment(key.rsplit("/", 1)[-1] or key)}
+        if "ContentLength" in resp:
+            headers["Content-Length"] = str(resp["ContentLength"])
+        return RelayResponse(
+            # Iterating the body itself would yield 1 KiB chunks, each a hop through the thread pool.
+            body.iter_chunks(RELAY_CHUNK_BYTES),
+            upstream=body,
             media_type=resp.get("ContentType", "application/octet-stream"),
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers=headers,
         )
 
     try:

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -8,7 +9,9 @@ from fastapi import FastAPI, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.concurrency import run_in_threadpool
+from starlette.convertors import PathConvertor, register_url_convertor
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from botocore.exceptions import (
     SSOError,
@@ -16,8 +19,19 @@ from botocore.exceptions import (
     UnauthorizedSSOTokenError,
 )
 
-from backend.config import LOG_LEVEL, STACKPORT_ALLOW_WRITES, STACKPORT_LEARN, STACKPORT_PORT
-from backend.routes import dynamodb, ec2, endpoints, iam, lambda_svc, learn, logs, monitoring, resources, rds, s3, secretsmanager, sns, sqs, stats, stepfunctions, tags
+from backend.config import (
+    LOG_LEVEL,
+    STACKPORT_ALLOW_WRITES,
+    STACKPORT_CORS_ORIGINS,
+    STACKPORT_LEARN,
+    STACKPORT_LOG_AWS_WIRE,
+    STACKPORT_PORT,
+)
+from backend import emulators
+from backend.error_handlers import install_aws_error_handlers
+from backend.origins import CrossSiteGuard, HostGuard
+from backend.routes import activity, bedrock, cognito, connection_details, dynamodb, ec2, endpoints, explorer, iam, lambda_svc, learn, logs, monitoring, resources, rds, s3, secretsmanager, sns, sqs, stats, stepfunctions, tags, kms, try_it
+from backend.service_models import is_read_operation
 from backend.websocket import logs_tail_endpoint, probe_loop, websocket_endpoint
 
 
@@ -37,6 +51,20 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# botocore logs every request and response at DEBUG, bodies and signed headers
+# included: parameter values, secrets and session tokens.
+AWS_WIRE_LOGGERS = ("botocore.endpoint", "botocore.parsers", "botocore.auth")
+
+
+def configure_aws_wire_logs(enabled: bool) -> None:
+    """Leave botocore's wire logs out of LOG_LEVEL=DEBUG unless STACKPORT_LOG_AWS_WIRE asks for them."""
+    level = logging.NOTSET if enabled else max(logging.INFO, logging.getLogger().level)
+    for name in AWS_WIRE_LOGGERS:
+        logging.getLogger(name).setLevel(level)
+
+
+configure_aws_wire_logs(STACKPORT_LOG_AWS_WIRE)
+
 # Suppress noisy healthcheck access logs at non-DEBUG levels
 logging.getLogger("uvicorn.access").addFilter(HealthcheckFilter())
 
@@ -45,24 +73,37 @@ async def lifespan(app: FastAPI):
     # Startup: launch the WebSocket probe loop
     task = asyncio.create_task(probe_loop())
     yield
-    # Shutdown: cancel the background task
+    # Shutdown: cancel the background task and pending emulator identifications
     task.cancel()
+    emulators.shutdown()
 
 
 app = FastAPI(title="StackPort", docs_url="/api/docs", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if STACKPORT_CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=STACKPORT_CORS_ORIGINS,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
-class ReadOnlyMiddleware(BaseHTTPMiddleware):
-    """Block write operations when STACKPORT_ALLOW_WRITES is False."""
+class ReadOnlyMiddleware:
+    """Block write operations when STACKPORT_ALLOW_WRITES is False.
+
+    Plain ASGI rather than Starlette's BaseHTTPMiddleware: that one finishes a
+    streaming response normally even when the stream fails halfway, so a cut-off
+    download (S3 objects, Lambda code) would reach the browser looking complete.
+    """
 
     WRITE_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+    # Resetting the emulator behind a saved endpoint: a write to the emulator,
+    # however much it looks like endpoint management.
+    EMULATOR_RESET = re.compile(r"/api/endpoints/[^/]+/reset/?")
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
 
     @staticmethod
     def _is_read_only_post(path: str) -> bool:
@@ -73,40 +114,59 @@ class ReadOnlyMiddleware(BaseHTTPMiddleware):
             return True
         if path == "/api/monitoring/metric-data":
             return True
+        # Try it calls a stage or function URL: it runs the resource's code, like an invoke
+        if try_it.is_send_path(path):
+            return True
+        # Invoking a model runs inference but changes no AWS resource
+        if path == "/api/bedrock/converse":
+            return True
         # Step Functions start/stop execution are writes, not reads
         return False
 
-    async def dispatch(self, request: Request, call_next):
-        if STACKPORT_ALLOW_WRITES:
-            return await call_next(request)
-
+    @classmethod
+    async def _is_allowed(cls, method: str, path: str) -> bool:
         # Allow all GET/HEAD/OPTIONS
-        if request.method not in self.WRITE_METHODS:
-            return await call_next(request)
+        if method not in cls.WRITE_METHODS:
+            return True
 
         # Allow endpoint management (infra config, not AWS writes)
-        path = request.url.path
-        if path.startswith("/api/endpoints"):
-            return await call_next(request)
+        if path.startswith("/api/endpoints") and not cls.EMULATOR_RESET.fullmatch(path):
+            return True
 
         # Learn progress is local state, not an AWS write. Lessons still can't
         # create anything in read-only mode, but they remain readable and
         # steps whose resources already exist still verify.
         if path.startswith("/api/learn"):
-            return await call_next(request)
+            return True
+
+        if method != "POST":
+            return False
+        # API Explorer runs: only operations that exist and only read. Telling
+        # may load a service model (tens of milliseconds), so off the event loop.
+        explorer_run = explorer.operation_run_by(path)
+        if explorer_run is not None:
+            return await run_in_threadpool(is_read_operation, *explorer_run)
 
         # Allow read-only POST operations (query, invoke)
-        if request.method == "POST" and self._is_read_only_post(path):
-            return await call_next(request)
+        return cls._is_read_only_post(path)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or STACKPORT_ALLOW_WRITES or await self._is_allowed(scope["method"], scope["path"]):
+            await self.app(scope, receive, send)
+            return
 
         # Block all write operations
-        return JSONResponse(
+        response = JSONResponse(
             status_code=403,
             content={"detail": "Write operations are disabled. Set STACKPORT_ALLOW_WRITES=true to enable."},
         )
+        await response(scope, receive, send)
 
 
 app.add_middleware(ReadOnlyMiddleware)
+# Added last, so they run first: other websites never reach the routes.
+app.add_middleware(CrossSiteGuard)
+app.add_middleware(HostGuard)
 
 
 @app.exception_handler(SSOTokenLoadError)
@@ -120,6 +180,9 @@ async def sso_error_handler(_request: Request, exc: Exception):
             "detail": f"AWS SSO session expired or invalid. Run `aws sso login --profile <profile>` to refresh. Error: {exc}"
         },
     )
+
+
+install_aws_error_handlers(app)
 
 app.include_router(stats.router, prefix="/api")
 app.include_router(endpoints.router, prefix="/api")
@@ -137,6 +200,13 @@ app.include_router(resources.router, prefix="/api")
 app.include_router(rds.router, prefix="/api/rds", tags=["rds"])
 app.include_router(monitoring.router, prefix="/api/monitoring", tags=["monitoring"])
 app.include_router(sns.router, prefix="/api/sns", tags=["sns"])
+app.include_router(kms.router, prefix="/api/kms", tags=["kms"])
+app.include_router(explorer.router, prefix=explorer.PREFIX, tags=["explorer"])
+app.include_router(activity.router, prefix="/api/activity", tags=["activity"])
+app.include_router(try_it.router, prefix=try_it.PREFIX, tags=["try-it"])
+app.include_router(connection_details.router, prefix="/api/connection-details", tags=["connection-details"])
+app.include_router(bedrock.router, prefix="/api/bedrock", tags=["bedrock"])
+app.include_router(cognito.router, prefix="/api/cognito", tags=["cognito"])
 if STACKPORT_LEARN:
     app.include_router(learn.router, prefix="/api/learn", tags=["learn"])
 
@@ -153,19 +223,36 @@ async def ws_logs_tail(websocket: WebSocket):
     await logs_tail_endpoint(websocket)
 
 
-# Serve UI static files — mount assets under /assets, SPA fallback for everything else
+class AppPagePath(PathConvertor):
+    """A path the SPA fallback answers: anything except /api, /ws and paths under them.
+
+    Those never reach the fallback, so an unknown API path gets the same JSON
+    404 (or 405 for a known path and another method) as when the UI isn't
+    built, rather than the app page with a 200.
+    """
+
+    regex = r"(?!(?:api|ws)(?:/|$)).*"
+
+
+register_url_convertor("app_page", AppPagePath())
+
+# Serve UI static files — mount assets under /assets, SPA fallback for every other page
 ui_dist = os.path.join(os.path.dirname(__file__), "..", "ui", "dist")
 if os.path.isdir(ui_dist):
     app.mount("/assets", StaticFiles(directory=os.path.join(ui_dist, "assets")), name="assets")
 
-    @app.get("/{path:path}")
+    ui_root = os.path.realpath(ui_dist)
+
+    @app.get("/{path:app_page}")
     def spa_fallback(path: str):
-        # Try to serve the file directly
-        file_path = os.path.join(ui_dist, path)
-        if path and os.path.isfile(file_path):
-            return FileResponse(file_path)
+        # Serve a file from ui/dist when the path names one inside it. The path
+        # comes from the URL, where %2F decodes to "/", so resolve it and check
+        # it is still under ui/dist before touching the filesystem.
+        candidate = os.path.realpath(os.path.join(ui_root, path))
+        if path and os.path.commonpath([ui_root, candidate]) == ui_root and os.path.isfile(candidate):
+            return FileResponse(candidate)
         # SPA fallback: return index.html
-        return FileResponse(os.path.join(ui_dist, "index.html"))
+        return FileResponse(os.path.join(ui_root, "index.html"))
 
 
 def cli():

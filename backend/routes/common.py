@@ -1,33 +1,21 @@
 """Common route dependencies and utilities."""
 
-from dataclasses import dataclass
-
-from fastapi import Depends, Query
+from fastapi import HTTPException, Query
 
 from backend.config import endpoint_store
+from backend.connection import EndpointInfo, InvalidEndpointUrl, check_endpoint_url, is_direct_endpoint_url
+
+__all__ = [
+    "EndpointInfo",
+    "UnknownEndpoint",
+    "endpoint_info_for",
+    "get_endpoint_info",
+    "get_endpoint_url",
+]
 
 
-@dataclass(frozen=True)
-class EndpointInfo:
-    """Resolved endpoint URL, region, and auth configuration."""
-
-    url: str | None
-    region: str | None
-    auth_type: str = "default"
-    auth_profile: str | None = None
-    auth_access_key_id: str | None = None
-    auth_secret_access_key: str | None = None
-
-    def client_kwargs(self) -> dict:
-        """Return kwargs to pass to get_client beyond service_name."""
-        return {
-            "endpoint_url": self.url,
-            "region": self.region,
-            "auth_type": self.auth_type,
-            "auth_profile": self.auth_profile,
-            "auth_access_key_id": self.auth_access_key_id,
-            "auth_secret_access_key": self.auth_secret_access_key,
-        }
+class UnknownEndpoint(LookupError):
+    """A name that matches no saved endpoint."""
 
 
 def get_endpoint_url(endpoint: str | None = Query(None, description="Endpoint name or URL")) -> str | None:
@@ -39,25 +27,44 @@ def get_endpoint_url(endpoint: str | None = Query(None, description="Endpoint na
     Returns:
         Endpoint URL to use for AWS API calls, or None for real AWS.
     """
+    if is_direct_endpoint_url(endpoint):
+        try:
+            return check_endpoint_url(endpoint)
+        except InvalidEndpointUrl as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     return endpoint_store.resolve(endpoint)
 
 
+def endpoint_info_for(endpoint: str | None, strict: bool = False) -> EndpointInfo:
+    """Resolve an endpoint name, a direct URL, or None (the default) to connection info.
+
+    An unknown name falls back to the default endpoint, which suits HTTP routes;
+    ``strict`` raises instead, for callers where a typo shouldn't pick another endpoint.
+
+    Raises:
+        InvalidEndpointUrl: a direct URL StackPort refuses to use.
+        UnknownEndpoint: ``strict`` and the name matches no saved endpoint.
+    """
+    if is_direct_endpoint_url(endpoint):
+        return EndpointInfo(url=check_endpoint_url(endpoint), region=None)
+    if strict and endpoint is not None and endpoint_store.get(endpoint) is None:
+        known = ", ".join(sorted(endpoint_store.list_all())) or "none"
+        raise UnknownEndpoint(f"'{endpoint}' is not a saved endpoint name or an http(s) URL. Saved endpoints: {known}.")
+    entry = endpoint_store.resolve_full(endpoint)
+    if entry:
+        return EndpointInfo.from_entry(entry)
+
+    url, region = endpoint_store.resolve_with_region(endpoint)
+    return EndpointInfo(url=url, region=region)
+
+
 def get_endpoint_info(endpoint: str | None = Query(None, description="Endpoint name or URL")) -> EndpointInfo:
-    """Resolve endpoint query param to URL, region, and auth config.
+    """Resolve endpoint query param to URL, region, auth, and TLS config.
 
     This dependency resolves the endpoint name to full connection info,
     including auth type and credentials/profile.
     """
-    entry = endpoint_store.resolve_full(endpoint)
-    if entry:
-        return EndpointInfo(
-            url=entry["url"],
-            region=entry.get("region"),
-            auth_type=entry.get("auth_type", "default"),
-            auth_profile=entry.get("auth_profile"),
-            auth_access_key_id=entry.get("auth_access_key_id"),
-            auth_secret_access_key=entry.get("auth_secret_access_key"),
-        )
-
-    url, region = endpoint_store.resolve_with_region(endpoint)
-    return EndpointInfo(url=url, region=region)
+    try:
+        return endpoint_info_for(endpoint)
+    except InvalidEndpointUrl as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -8,13 +8,14 @@ import type { LearnRun, LearnStepState } from '@/contexts/learn-context'
 import { useEndpoint } from '@/hooks/useEndpoint'
 import { useHealth } from '@/hooks/useHealth'
 import {
+  fetchLearnCliSetup,
   fetchLearnTrail,
   markLearnStep,
   resetLearnProgress,
   setLearnVariable,
   verifyLearnStep,
 } from '@/lib/api'
-import type { LearnCompleted, LearnStep, LearnTrail, LearnVariables } from '@/lib/types'
+import type { LearnCliSetup, LearnCompleted, LearnStep, LearnTrail, LearnVariables } from '@/lib/types'
 import { buildTutorial } from '@/components/cloudscape/learn/buildTutorial'
 import { FALLBACK_HOTSPOT_ID, resolveHotspotId } from '@/components/cloudscape/learn/hotspots'
 
@@ -45,6 +46,7 @@ export function LearnProvider({ children }: { children: ReactNode }) {
   const [completed, setCompleted] = useState<LearnCompleted>({})
   const [skipped, setSkipped] = useState<LearnCompleted>({})
   const [variables, setVariables] = useState<LearnVariables>({})
+  const [cliSetup, setCliSetup] = useState<LearnCliSetup | null>(null)
   const [loading, setLoading] = useState(false)
 
   // AnnotationContext holds on to the onStepChange handler it was given, so
@@ -71,6 +73,7 @@ export function LearnProvider({ children }: { children: ReactNode }) {
       setVariables(data.variables ?? {})
     } catch {
       setTrail(null)
+      setCliSetup(null)
     } finally {
       setLoading(false)
     }
@@ -79,6 +82,32 @@ export function LearnProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void load()
   }, [load])
+
+  // The emulator is identified in the background, so the first answer can be
+  // empty. Asking again when a lesson starts and when health reports a
+  // different emulator catches it, and only touches this state: the tutorial
+  // object must not be rebuilt (see CLAUDE.md, Learn Module).
+  const runLessonId = run?.lesson.id
+  const emulatorId = health?.emulator?.id
+  useEffect(() => {
+    // another endpoint's setup must never show against this one
+    setCliSetup(null)
+  }, [activeEndpoint])
+
+  useEffect(() => {
+    if (!enabled) return
+    let cancelled = false
+    fetchLearnCliSetup(activeEndpoint)
+      .then((setup) => {
+        if (!cancelled) setCliSetup(setup)
+      })
+      .catch(() => {
+        if (!cancelled) setCliSetup(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [enabled, activeEndpoint, runLessonId, emulatorId])
 
   const isStepDone = useCallback(
     (lessonId: string, stepId: string) => (completed[lessonId] ?? []).includes(stepId),
@@ -335,6 +364,7 @@ export function LearnProvider({ children }: { children: ReactNode }) {
       completed,
       skipped,
       variables,
+      cliSetup,
       run,
       stepIndex,
       frontier,
@@ -359,6 +389,7 @@ export function LearnProvider({ children }: { children: ReactNode }) {
       completed,
       skipped,
       variables,
+      cliSetup,
       run,
       stepIndex,
       frontier,

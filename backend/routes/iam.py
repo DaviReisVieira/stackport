@@ -1,6 +1,4 @@
-import json
 import logging
-from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, Query
 
@@ -12,20 +10,28 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _decode_policy_document(encoded_doc: str) -> dict:
-    """Decode URL-encoded policy document JSON."""
-    try:
-        decoded = unquote(encoded_doc)
-        return json.loads(decoded)
-    except Exception:
-        logger.debug("Failed to decode policy document", exc_info=True)
-        return {}
+def _policy_document(document: object) -> dict:
+    """A policy document from an IAM response.
+
+    IAM sends policy documents as URL-encoded JSON, and botocore decodes and
+    parses them into dicts. One it couldn't parse is left as the text that came,
+    which isn't a document to show.
+    """
+    if isinstance(document, dict):
+        return document
+    if document:
+        logger.debug("The endpoint sent a policy document that isn't JSON: %.200r", document)
+    return {}
+
+
+# IAM returns 100 items a page unless asked for more; 1000 is the most it allows.
+_PAGES = {"PageSize": 1000}
 
 
 @router.get("/users")
 def list_users(ep: EndpointInfo = Depends(get_endpoint_info)):
     iam = get_client("iam", **ep.client_kwargs())
-    response = iam.list_users()
+    pages = iam.get_paginator("list_users").paginate(PaginationConfig=_PAGES)
     users = [
         {
             "UserName": u["UserName"],
@@ -34,7 +40,8 @@ def list_users(ep: EndpointInfo = Depends(get_endpoint_info)):
             "Path": u.get("Path", "/"),
             "CreateDate": u["CreateDate"].isoformat(),
         }
-        for u in response.get("Users", [])
+        for page in pages
+        for u in page.get("Users", [])
     ]
     return {"users": users}
 
@@ -57,7 +64,7 @@ def get_user_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
     for policy_name in inline_names_resp.get("PolicyNames", []):
         try:
             policy_resp = iam.get_user_policy(UserName=name, PolicyName=policy_name)
-            doc = _decode_policy_document(policy_resp["PolicyDocument"])
+            doc = _policy_document(policy_resp["PolicyDocument"])
             inline_policies.append({"name": policy_name, "document": doc})
         except Exception:
             logger.debug("Failed to get inline policy %s for user %s", policy_name, name, exc_info=True)
@@ -102,7 +109,7 @@ def get_user_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
 @router.get("/roles")
 def list_roles(ep: EndpointInfo = Depends(get_endpoint_info)):
     iam = get_client("iam", **ep.client_kwargs())
-    response = iam.list_roles()
+    pages = iam.get_paginator("list_roles").paginate(PaginationConfig=_PAGES)
     roles = [
         {
             "RoleName": r["RoleName"],
@@ -112,7 +119,8 @@ def list_roles(ep: EndpointInfo = Depends(get_endpoint_info)):
             "CreateDate": r["CreateDate"].isoformat(),
             "MaxSessionDuration": r.get("MaxSessionDuration"),
         }
-        for r in response.get("Roles", [])
+        for page in pages
+        for r in page.get("Roles", [])
     ]
     return {"roles": roles}
 
@@ -124,7 +132,7 @@ def get_role_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
     # Get role detail (includes AssumeRolePolicyDocument)
     role_resp = iam.get_role(RoleName=name)
     role = role_resp["Role"]
-    trust_policy = _decode_policy_document(role.get("AssumeRolePolicyDocument", ""))
+    trust_policy = _policy_document(role.get("AssumeRolePolicyDocument"))
 
     # Get attached managed policies
     attached_resp = iam.list_attached_role_policies(RoleName=name)
@@ -136,7 +144,7 @@ def get_role_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
     for policy_name in inline_names_resp.get("PolicyNames", []):
         try:
             policy_resp = iam.get_role_policy(RoleName=name, PolicyName=policy_name)
-            doc = _decode_policy_document(policy_resp["PolicyDocument"])
+            doc = _policy_document(policy_resp["PolicyDocument"])
             inline_policies.append({"name": policy_name, "document": doc})
         except Exception:
             logger.debug("Failed to get inline policy %s for role %s", policy_name, name, exc_info=True)
@@ -168,7 +176,7 @@ def get_role_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
 @router.get("/groups")
 def list_groups(ep: EndpointInfo = Depends(get_endpoint_info)):
     iam = get_client("iam", **ep.client_kwargs())
-    response = iam.list_groups()
+    pages = iam.get_paginator("list_groups").paginate(PaginationConfig=_PAGES)
     groups = [
         {
             "GroupName": g["GroupName"],
@@ -177,7 +185,8 @@ def list_groups(ep: EndpointInfo = Depends(get_endpoint_info)):
             "Path": g.get("Path", "/"),
             "CreateDate": g["CreateDate"].isoformat(),
         }
-        for g in response.get("Groups", [])
+        for page in pages
+        for g in page.get("Groups", [])
     ]
     return {"groups": groups}
 
@@ -186,10 +195,13 @@ def list_groups(ep: EndpointInfo = Depends(get_endpoint_info)):
 def get_group_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
     iam = get_client("iam", **ep.client_kwargs())
 
-    # Get group detail and members
-    group_resp = iam.get_group(GroupName=name)
-    group = group_resp["Group"]
-    users = group_resp.get("Users", [])
+    # Get group detail and members. A group can have any number of members, and
+    # every page repeats the group.
+    group = None
+    users = []
+    for page in iam.get_paginator("get_group").paginate(GroupName=name, PaginationConfig=_PAGES):
+        group = page["Group"]
+        users.extend(page.get("Users", []))
 
     # Get attached managed policies
     attached_resp = iam.list_attached_group_policies(GroupName=name)
@@ -201,7 +213,7 @@ def get_group_detail(name: str, ep: EndpointInfo = Depends(get_endpoint_info)):
     for policy_name in inline_names_resp.get("PolicyNames", []):
         try:
             policy_resp = iam.get_group_policy(GroupName=name, PolicyName=policy_name)
-            doc = _decode_policy_document(policy_resp["PolicyDocument"])
+            doc = _policy_document(policy_resp["PolicyDocument"])
             inline_policies.append({"name": policy_name, "document": doc})
         except Exception:
             logger.debug("Failed to get inline policy %s for group %s", policy_name, name, exc_info=True)
@@ -227,7 +239,7 @@ def list_policies(scope: str = Query(default="Local", description="Policy scope:
     if scope in ["Local", "AWS"]:
         params["Scope"] = scope
 
-    response = iam.list_policies(**params)
+    pages = iam.get_paginator("list_policies").paginate(**params, PaginationConfig=_PAGES)
     policies = [
         {
             "PolicyName": p["PolicyName"],
@@ -239,7 +251,8 @@ def list_policies(scope: str = Query(default="Local", description="Policy scope:
             "CreateDate": p["CreateDate"].isoformat(),
             "UpdateDate": p["UpdateDate"].isoformat(),
         }
-        for p in response.get("Policies", [])
+        for page in pages
+        for p in page.get("Policies", [])
     ]
     return {"policies": policies}
 
@@ -258,19 +271,19 @@ def get_policy_detail(arn: str, ep: EndpointInfo = Depends(get_endpoint_info)):
     if version_id:
         try:
             version_resp = iam.get_policy_version(PolicyArn=arn, VersionId=version_id)
-            document = _decode_policy_document(version_resp["PolicyVersion"]["Document"])
+            document = _policy_document(version_resp["PolicyVersion"]["Document"])
         except Exception:
             logger.debug("Failed to get policy document for %s", arn, exc_info=True)
 
     # Get attached entities
     attached_to = {"users": [], "roles": [], "groups": []}
     try:
-        entities_resp = iam.list_entities_for_policy(PolicyArn=arn)
-        attached_to = {
-            "users": entities_resp.get("PolicyUsers", []),
-            "roles": entities_resp.get("PolicyRoles", []),
-            "groups": entities_resp.get("PolicyGroups", []),
-        }
+        entities = {"users": [], "roles": [], "groups": []}
+        for page in iam.get_paginator("list_entities_for_policy").paginate(PolicyArn=arn, PaginationConfig=_PAGES):
+            entities["users"].extend(page.get("PolicyUsers", []))
+            entities["roles"].extend(page.get("PolicyRoles", []))
+            entities["groups"].extend(page.get("PolicyGroups", []))
+        attached_to = entities
     except Exception:
         logger.debug("Failed to get attached entities for %s", arn, exc_info=True)
 

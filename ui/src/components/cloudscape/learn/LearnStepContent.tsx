@@ -11,6 +11,8 @@ import StatusIndicator from '@cloudscape-design/components/status-indicator'
 import Tabs from '@cloudscape-design/components/tabs'
 import { useLearn } from '@/hooks/useLearn'
 import type { LearnStep } from '@/lib/types'
+import { CliSetupBlock } from './CliSetupBlock'
+import { CopyableCode } from './CopyableCode'
 import { Prose } from './Prose'
 
 const PATH_PREFERENCE_KEY = 'stackport.learn.path'
@@ -179,23 +181,14 @@ function ConsoleFields({ step }: { step: LearnStep }) {
 }
 
 function CliPath({ step }: { step: LearnStep }) {
+  const { cliSetup } = useLearn()
   const cli = step.commands?.cli
   if (!cli) return null
 
   return (
     <SpaceBetween size="s">
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-        <Box variant="code" padding="n">
-          <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>{cli}</pre>
-        </Box>
-        <CopyToClipboard
-          copyButtonAriaLabel="Copy command"
-          textToCopy={cli}
-          variant="icon"
-          copySuccessText="Command copied"
-          copyErrorText="Could not copy the command"
-        />
-      </div>
+      {cliSetup && <CliSetupBlock setup={cliSetup} />}
+      <CopyableCode text={cli} copyLabel="command" />
       {step.cliNotes && step.cliNotes.length > 0 && (
         <ExpandableSection headerText="What each part does" variant="footer">
           <SpaceBetween size="xs">

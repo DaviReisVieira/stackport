@@ -50,6 +50,7 @@ import type {
 } from '@/lib/types'
 import { useEndpoint } from '@/hooks/useEndpoint'
 import { useFetch } from '@/hooks/useFetch'
+import { ConnectionDetails } from '../connect/ConnectionDetails'
 import { useSQSFavoriteMessages } from '@/hooks/useSQSFavoriteMessages'
 
 type ModalKind = 'create' | 'send' | 'batch-send' | 'settings' | 'purge' | 'delete'
@@ -284,7 +285,7 @@ function EditSettingsModal({ queue, onClose, onDone }: { queue: SQSQueueDetail; 
   const [retention, setRetention] = useState(String(queue.messageRetentionPeriod))
   const [delay, setDelay] = useState(String(queue.delaySeconds))
   const [maxSize, setMaxSize] = useState(String(queue.maximumMessageSize))
-  const [receiveWait, setReceiveWait] = useState('0')
+  const [receiveWait, setReceiveWait] = useState(String(queue.receiveMessageWaitTime))
   const [dlqEnabled, setDlqEnabled] = useState(Boolean(queue.redrivePolicy))
   const [dlqArn, setDlqArn] = useState(queue.redrivePolicy?.deadLetterTargetArn ?? '')
   const [maxReceiveCount, setMaxReceiveCount] = useState(String(queue.redrivePolicy?.maxReceiveCount ?? 5))
@@ -1111,6 +1112,7 @@ function MessagesPanel({ queue, onCountsChanged }: { queue: SQSQueueDetail; onCo
             id: 'actions',
             header: '',
             width: 130,
+            minWidth: 130,
             cell: (m) => (
               <SpaceBetween direction="horizontal" size="xxs">
                 <Button
@@ -1149,6 +1151,7 @@ function ConfigPanel({ detail }: { detail: SQSQueueDetail }) {
     ['Message retention', `${detail.messageRetentionPeriod}s`],
     ['Delivery delay', `${detail.delaySeconds}s`],
     ['Maximum message size', `${detail.maximumMessageSize} bytes`],
+    ['Receive message wait time', `${detail.receiveMessageWaitTime}s`],
     ['Content-based deduplication', detail.contentBasedDeduplication ? 'Enabled' : 'Disabled'],
     ['Dead-letter queue', detail.redrivePolicy ? `${detail.redrivePolicy.deadLetterTargetArn} (max ${detail.redrivePolicy.maxReceiveCount})` : 'None'],
   ]
@@ -1319,6 +1322,11 @@ function QueueDetailView({
             id: 'config',
             label: 'Configuration',
             content: <ConfigPanel detail={detail} />,
+          },
+          {
+            id: 'connect',
+            label: 'Connect',
+            content: <ConnectionDetails service="sqs" resourceType="queues" resourceId={detail.name} />,
           },
           {
             id: 'tags',

@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 
 from backend.config import STACKPORT_DATA_DIR
+from backend.learn.cli_setup import cli_setup_for
 from backend.learn.verify import run_check
 from backend.learn_store import LearnProgressStore
 from backend.routes.common import EndpointInfo, get_endpoint_info
@@ -153,6 +154,17 @@ def get_trail(trail_id: str, ep: EndpointInfo = Depends(get_endpoint_info)) -> d
         "skipped": progress["skipped"].get(trail_id, {}),
         "variables": variables,
     }
+
+
+@router.get("/cli-setup")
+def get_cli_setup(ep: EndpointInfo = Depends(get_endpoint_info)) -> dict[str, Any]:
+    """What the CLI needs for this endpoint beyond ``--endpoint-url``, or null.
+
+    Separate from the trail because it can change without the trail changing:
+    an emulator is identified in the background, so the first answer may be
+    empty and the UI asks again.
+    """
+    return {"cliSetup": cli_setup_for(ep)}
 
 
 def _progress_payload(trail_id: str, progress: dict) -> dict[str, Any]:

@@ -1,9 +1,15 @@
 import type {
+  ActivityPage,
+  ActivityQuery,
   BulkDeleteRequest,
+  ClassifiedError,
+  ConnectionCheck,
   BulkOperationResponse,
   BulkTagRequest,
+  ConnectionDetailsResponse,
   DynamoDBBatchOperation,
   DynamoDBItem,
+  DynamoDBItemCount,
   DynamoDBItemFormat,
   DynamoDBQueryRequest,
   DynamoDBQueryResponse,
@@ -19,7 +25,15 @@ import type {
   EC2ListASGsResponse,
   EC2SecurityGroup,
   EC2VPC,
+  EmulatorResetResponse,
+  EndpointConnectionSettings,
   EndpointsResponse,
+  ErrorKind,
+  ExplorerOperation,
+  ExplorerRunRequest,
+  ExplorerRunResponse,
+  ExplorerService,
+  ExplorerServicesResponse,
   HealthResponse,
   IAMGroup,
   IAMGroupDetail,
@@ -39,6 +53,7 @@ import type {
   LambdaVersion,
   LearnCompleted,
   LearnProgressResponse,
+  LearnCliSetup,
   LearnTrailResponse,
   LearnTrailSummary,
   LearnVerifyResponse,
@@ -77,6 +92,7 @@ import type {
   SQSUpdateAttributesRequest,
   StartExecutionRequest,
   StartExecutionResponse,
+  SavedEndpoint,
   StatsResponse,
   StepFunctionsExecution,
   StepFunctionsExecutionDetail,
@@ -87,12 +103,34 @@ import type {
   StopExecutionResponse,
   TagsSupportedResponse,
   CloudWatchAlarm,
+  BedrockConverseRequest,
+  BedrockConverseResponse,
+  BedrockModelsResponse,
   SNSTopic,
   SNSTopicDetail,
   CloudWatchDashboardDetail,
   CloudWatchDashboardEntry,
   MetricDataQueryInput,
   MetricSeries,
+  KMSKey,
+  KMSKeyDetail,
+  KMSKeyGrant,
+  KMSKeyAlias,
+  TryItFunctionUrlTarget,
+  TryItRequest,
+  TryItResponse,
+  TryItStageTarget,
+  TryItTarget,
+  TryItTargets,
+  CognitoUserPool,
+  CognitoUserPoolDetail,
+  CognitoUser,
+  CognitoUserDetail,
+  CognitoGroup,
+  CognitoGroupDetail,
+  CognitoUserPoolClient,
+  CognitoIdentityPool,
+  CognitoIdentityPoolDetail,
 } from './types'
 
 const API_BASE = '/api'
@@ -109,13 +147,6 @@ function encodeS3ObjectKeyInPath(key: string): string {
   return key.split('/').map(encodeURIComponent).join('/')
 }
 
-async function fetchJSON<T>(url: string): Promise<T> {
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
-  return res.json()
-}
-
-
 /** FastAPI returns a string detail for HTTPException and a list of errors for 422. */
 function detailMessage(data: unknown): string | null {
   if (!data || typeof data !== 'object') return null
@@ -126,6 +157,73 @@ function detailMessage(data: unknown): string | null {
     if (first?.msg) return first.msg.replace(/^Value error, /, '')
   }
   return null
+}
+
+const ERROR_KINDS: ReadonlySet<string> = new Set<ErrorKind>([
+  'not_implemented',
+  'credentials',
+  'forbidden',
+  'tls',
+  'unreachable',
+  'other',
+])
+
+function classifiedError(data: unknown): ClassifiedError | null {
+  if (!data || typeof data !== 'object') return null
+  const error = (data as { error?: unknown }).error
+  if (!error || typeof error !== 'object') return null
+  const { kind, message } = error as { kind?: unknown; message?: unknown }
+  if (typeof kind !== 'string' || !ERROR_KINDS.has(kind) || typeof message !== 'string') return null
+  return error as ClassifiedError
+}
+
+/**
+ * A failed API call. `message` is the backend's `detail` when it sent one;
+ * `classified` says what kind of failure it was when the endpoint caused it
+ * (an operation the emulator doesn't implement, rejected credentials, ...).
+ */
+export class ApiError extends Error {
+  readonly status: number
+  readonly classified: ClassifiedError | null
+
+  constructor(status: number, message: string, classified: ClassifiedError | null = null) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.classified = classified
+  }
+
+  /** The message alone, so `Failed to create topic: ${error}` reads as one sentence. */
+  override toString(): string {
+    return this.message
+  }
+}
+
+/** The status line, for a failure whose body doesn't explain it. HTTP/2 has no status text. */
+function statusLine(status: number, statusText: string): string {
+  return statusText ? `${status}: ${statusText}` : `HTTP ${status}`
+}
+
+/** An ApiError from a failed response's parsed body (null when it wasn't JSON). */
+function apiErrorFromBody(status: number, body: unknown, fallback: string): ApiError {
+  return new ApiError(status, detailMessage(body) ?? fallback, classifiedError(body))
+}
+
+/** Build an ApiError from a non-2xx response, reading the JSON body when there is one. */
+export async function apiErrorFrom(res: Response): Promise<ApiError> {
+  let data: unknown = null
+  try {
+    data = await res.json()
+  } catch {
+    data = null
+  }
+  return apiErrorFromBody(res.status, data, statusLine(res.status, res.statusText))
+}
+
+async function fetchJSON<T>(url: string): Promise<T> {
+  const res = await fetch(url)
+  if (!res.ok) throw await apiErrorFrom(res)
+  return res.json()
 }
 
 // --- Endpoints ---
@@ -142,8 +240,8 @@ export async function addEndpoint(
   name: string,
   url: string | null,
   region?: string | null,
-  auth?: { auth_type?: string; auth_profile?: string | null; auth_access_key_id?: string | null; auth_secret_access_key?: string | null },
-): Promise<{ name: string; url: string | null; source: string; region: string; auth_type: string }> {
+  settings?: EndpointConnectionSettings,
+): Promise<SavedEndpoint> {
   const res = await fetch(`${API_BASE}/endpoints`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -151,13 +249,10 @@ export async function addEndpoint(
       name,
       url,
       region: region ?? null,
-      ...auth,
+      ...settings,
     }),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -165,20 +260,17 @@ export async function updateEndpoint(
   name: string,
   url: string | null,
   region?: string | null,
-  auth?: { auth_type?: string; auth_profile?: string | null; auth_access_key_id?: string | null; auth_secret_access_key?: string | null },
-): Promise<{ name: string; url: string | null; source: string; region: string; auth_type: string }> {
+  settings?: EndpointConnectionSettings,
+): Promise<SavedEndpoint> {
   const body: Record<string, unknown> = { url }
   if (region !== undefined) body.region = region
-  if (auth) Object.assign(body, auth)
+  if (settings) Object.assign(body, settings)
   const res = await fetch(`${API_BASE}/endpoints/${encodeURIComponent(name)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -186,7 +278,7 @@ export async function deleteEndpoint(name: string): Promise<void> {
   const res = await fetch(`${API_BASE}/endpoints/${encodeURIComponent(name)}`, {
     method: 'DELETE',
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
 }
 
 export async function setDefaultEndpoint(name: string): Promise<{ success: boolean; default: string; message: string }> {
@@ -195,33 +287,34 @@ export async function setDefaultEndpoint(name: string): Promise<{ success: boole
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
-export async function checkEndpointHealth(name: string): Promise<{ name: string; url: string | null; health: string; error: string | null }> {
+export async function checkEndpointHealth(name: string): Promise<ConnectionCheck & { name: string }> {
   const res = await fetch(`${API_BASE}/endpoints/${encodeURIComponent(name)}/health`, {
     method: 'POST',
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
-export async function testEndpointConnection(params: {
-  name: string
-  url: string | null
-  region: string | null
-  auth_type: string
-  auth_profile?: string | null
-  auth_access_key_id?: string | null
-  auth_secret_access_key?: string | null
-}): Promise<{ url: string | null; health: string; error: string | null }> {
+/** Wipe the state of the emulator behind a saved endpoint, with the emulator's own reset request. */
+export async function resetEndpointEmulator(name: string): Promise<EmulatorResetResponse> {
+  const res = await fetch(`${API_BASE}/endpoints/${encodeURIComponent(name)}/reset`, { method: 'POST' })
+  if (!res.ok) throw await apiErrorFrom(res)
+  return res.json()
+}
+
+export async function testEndpointConnection(
+  params: { name: string; url: string | null; region: string | null } & EndpointConnectionSettings,
+): Promise<ConnectionCheck> {
   const res = await fetch(`${API_BASE}/endpoints/test-connection`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -259,19 +352,12 @@ export async function createS3Bucket(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(detailMessage(data) || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function fetchS3Buckets(endpoint?: string | null): Promise<{ buckets: S3Bucket[] }> {
   return fetchJSON<{ buckets: S3Bucket[] }>(buildUrl('/s3/buckets', endpoint))
-}
-
-export async function fetchS3Bucket(bucket: string, endpoint?: string | null) {
-  return fetchJSON(buildUrl(`/s3/buckets/${encodeURIComponent(bucket)}`, endpoint))
 }
 
 export async function fetchS3Objects(bucket: string, prefix = '', delimiter = '/', endpoint?: string | null): Promise<S3ObjectsResponse> {
@@ -325,15 +411,14 @@ export function uploadS3Object(
     }
 
     xhr.onload = () => {
-      if (xhr.status === 413) {
-        reject(new Error('File exceeds maximum upload size'))
-        return
-      }
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.response as S3UploadResponse)
         return
       }
-      reject(new Error(`${xhr.status}: ${xhr.statusText}`))
+      // With responseType 'json', `response` is the parsed body (null when it wasn't JSON).
+      // A 413 from a proxy in front of StackPort has no detail of its own.
+      const fallback = xhr.status === 413 ? 'File exceeds maximum upload size' : statusLine(xhr.status, xhr.statusText)
+      reject(apiErrorFromBody(xhr.status, xhr.response, fallback))
     }
     xhr.onerror = () => reject(new Error('Network error'))
     xhr.onabort = () => reject(new DOMException('Aborted', 'AbortError'))
@@ -355,7 +440,7 @@ export function uploadS3Object(
 export async function deleteS3Object(bucket: string, key: string, endpoint?: string | null): Promise<S3DeleteObjectResponse> {
   const url = buildUrl(`/s3/buckets/${encodeURIComponent(bucket)}/objects/${encodeS3ObjectKeyInPath(key)}`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<S3DeleteObjectResponse>
 }
 
@@ -370,7 +455,7 @@ export async function deleteS3ObjectsBatch(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<S3DeleteBatchResponse>
 }
 
@@ -381,7 +466,7 @@ export async function createS3Folder(bucket: string, folderPrefix: string, endpo
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ prefix: folderPrefix }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<S3CreateFolderResponse>
 }
 
@@ -398,7 +483,7 @@ export async function putS3Versioning(bucket: string, status: string, endpoint?:
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ status }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<{ bucket: string; status: string }>
 }
 
@@ -415,14 +500,14 @@ export async function putS3Lifecycle(bucket: string, rules: Array<{ id: string; 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rules }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<{ bucket: string; rules_count: number }>
 }
 
 export async function deleteS3Lifecycle(bucket: string, endpoint?: string | null) {
   const url = buildUrl(`/s3/buckets/${encodeURIComponent(bucket)}/lifecycle`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<{ bucket: string; deleted: boolean }>
 }
 
@@ -443,7 +528,7 @@ export async function putS3Notifications(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ configurations }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<{ bucket: string; configurations_count: number }>
 }
 
@@ -460,7 +545,7 @@ export async function putS3BucketTags(bucket: string, tags: Record<string, strin
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tags }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<{ bucket: string; tags: Record<string, string> }>
 }
 
@@ -481,7 +566,7 @@ export async function putS3CORS(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ rules }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<{ bucket: string; rules_count: number }>
 }
 
@@ -504,10 +589,7 @@ export async function createDynamoDBTable(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(detailMessage(data) || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -530,6 +612,11 @@ export async function fetchDynamoDBItems(
   return fetchJSON<DynamoDBScanResponse>(buildUrl(`/dynamodb/tables/${encodeURIComponent(name)}/items`, endpoint, params))
 }
 
+/** Count a table's items with a scan, which reads the whole table. */
+export async function fetchDynamoDBItemCount(name: string, endpoint?: string | null): Promise<DynamoDBItemCount> {
+  return fetchJSON<DynamoDBItemCount>(buildUrl(`/dynamodb/tables/${encodeURIComponent(name)}/item-count`, endpoint))
+}
+
 export async function queryDynamoDBTable(name: string, request: DynamoDBQueryRequest, endpoint?: string | null): Promise<DynamoDBQueryResponse> {
   const url = buildUrl(`/dynamodb/tables/${encodeURIComponent(name)}/query`, endpoint)
   const res = await fetch(url, {
@@ -537,18 +624,8 @@ export async function queryDynamoDBTable(name: string, request: DynamoDBQueryReq
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
-}
-
-async function parseDynamoDBErrorResponse(res: Response, fallback: string): Promise<never> {
-  try {
-    const j = (await res.json()) as { detail?: unknown }
-    if (typeof j.detail === 'string') throw new Error(`${res.status}: ${j.detail}`)
-  } catch (e) {
-    if (e instanceof Error && e.message.startsWith(`${res.status}:`)) throw e
-  }
-  throw new Error(fallback)
 }
 
 export async function putDynamoDBItem(
@@ -564,9 +641,7 @@ export async function putDynamoDBItem(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ item, item_format: itemFormat }),
   })
-  if (!res.ok) {
-    await parseDynamoDBErrorResponse(res, `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<DynamoDBWriteResponse>
 }
 
@@ -591,9 +666,7 @@ export async function deleteDynamoDBItem(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ key, item_format: itemFormat }),
   })
-  if (!res.ok) {
-    await parseDynamoDBErrorResponse(res, `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<DynamoDBWriteResponse>
 }
 
@@ -609,9 +682,7 @@ export async function batchWriteDynamoDBItems(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ item_format: itemFormat, operations }),
   })
-  if (!res.ok) {
-    await parseDynamoDBErrorResponse(res, `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json() as Promise<DynamoDBWriteResponse>
 }
 
@@ -636,7 +707,7 @@ export async function invokeLambdaFunction(functionName: string, payload: Lambda
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -659,7 +730,7 @@ export async function updateLambdaConfiguration(functionName: string, config: La
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -680,7 +751,7 @@ export async function sendSQSMessage(queueName: string, request: SQSSendMessageR
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -703,13 +774,13 @@ export async function deleteSQSMessage(queueName: string, receiptHandle: string,
   const params = new URLSearchParams({ receipt_handle: receiptHandle })
   const url = buildUrl(`/sqs/queues/${encodeURIComponent(queueName)}/messages`, endpoint, params)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
 }
 
 export async function purgeSQSQueue(queueName: string, endpoint?: string | null): Promise<{ success: boolean; message: string }> {
   const url = buildUrl(`/sqs/queues/${encodeURIComponent(queueName)}/purge`, endpoint)
   const res = await fetch(url, { method: 'POST' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -720,14 +791,14 @@ export async function createSQSQueue(request: SQSCreateQueueRequest, endpoint?: 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function deleteSQSQueue(queueName: string, endpoint?: string | null): Promise<void> {
   const url = buildUrl(`/sqs/queues/${encodeURIComponent(queueName)}`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
 }
 
 export async function updateSQSQueueAttributes(
@@ -741,7 +812,7 @@ export async function updateSQSQueueAttributes(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -756,7 +827,7 @@ export async function sendSQSMessagesBatch(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -767,7 +838,7 @@ export async function deleteSQSMessagesBatch(queueName: string, request: SQSBatc
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
 }
 
 export async function updateSQSRedrivePolicy(
@@ -781,7 +852,7 @@ export async function updateSQSRedrivePolicy(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(policy || { deadLetterTargetArn: null, maxReceiveCount: null }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -836,28 +907,28 @@ export async function fetchEC2AutoscalingGroups(endpoint?: string | null): Promi
 export async function startEC2Instance(instanceId: string, endpoint?: string | null): Promise<EC2ActionResponse> {
   const url = buildUrl(`/ec2/instances/${encodeURIComponent(instanceId)}/start`, endpoint)
   const res = await fetch(url, { method: 'POST' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function stopEC2Instance(instanceId: string, endpoint?: string | null): Promise<EC2ActionResponse> {
   const url = buildUrl(`/ec2/instances/${encodeURIComponent(instanceId)}/stop`, endpoint)
   const res = await fetch(url, { method: 'POST' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function rebootEC2Instance(instanceId: string, endpoint?: string | null): Promise<EC2ActionResponse> {
   const url = buildUrl(`/ec2/instances/${encodeURIComponent(instanceId)}/reboot`, endpoint)
   const res = await fetch(url, { method: 'POST' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function terminateEC2Instance(instanceId: string, endpoint?: string | null): Promise<EC2ActionResponse> {
   const url = buildUrl(`/ec2/instances/${encodeURIComponent(instanceId)}/terminate`, endpoint)
   const res = await fetch(url, { method: 'POST' })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -907,10 +978,7 @@ export async function createSecret(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -925,10 +993,7 @@ export async function updateSecretValue(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -943,10 +1008,7 @@ export async function updateSecretMetadata(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -959,10 +1021,7 @@ export async function deleteSecret(
   if (force) params.set('force', 'true')
   const url = buildUrl(`/secretsmanager/secrets/${encodeURIComponent(secretId)}`, endpoint, params)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -972,10 +1031,7 @@ export async function restoreSecret(
 ): Promise<{ name: string; arn: string }> {
   const url = buildUrl(`/secretsmanager/secrets/${encodeURIComponent(secretId)}/restore`, endpoint)
   const res = await fetch(url, { method: 'POST' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1043,10 +1099,7 @@ export async function createLogGroup(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, retentionInDays: retentionInDays ?? null, tags: tags ?? {} }),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1056,10 +1109,7 @@ export async function deleteLogGroup(
 ): Promise<{ success: boolean; message: string }> {
   const url = buildUrl(`/logs/groups/${encodeURIComponent(logGroupName)}`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1074,10 +1124,7 @@ export async function setLogGroupRetention(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ retentionInDays }),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1088,10 +1135,7 @@ export async function deleteLogStream(
 ): Promise<{ success: boolean; message: string }> {
   const url = buildUrl(`/logs/groups/${encodeURIComponent(logGroupName)}/streams/${encodeURIComponent(logStreamName)}`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1125,7 +1169,7 @@ export async function updateResourceTags(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tags }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1136,7 +1180,7 @@ export async function bulkTag(request: BulkTagRequest, endpoint?: string | null)
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1147,7 +1191,7 @@ export async function bulkDelete(request: BulkDeleteRequest, endpoint?: string |
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1194,10 +1238,7 @@ export async function startStepFunctionsExecution(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1236,10 +1277,7 @@ export async function stopStepFunctionsExecution(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1316,7 +1354,7 @@ export async function fetchMetricData(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ queries, startMinutes }),
   })
-  if (!res.ok) throw new Error(`${res.status}: ${res.statusText}`)
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1340,20 +1378,14 @@ export async function createSNSTopic(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function deleteSNSTopic(arn: string, endpoint?: string | null): Promise<{ deleted: boolean }> {
   const url = buildUrl(`/sns/topics/${encodeURIComponent(arn)}`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1368,20 +1400,14 @@ export async function subscribeSNSTopic(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
 export async function unsubscribeSNS(subscriptionArn: string, endpoint?: string | null): Promise<{ deleted: boolean }> {
   const url = buildUrl(`/sns/subscriptions/${encodeURIComponent(subscriptionArn)}`, endpoint)
   const res = await fetch(url, { method: 'DELETE' })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1402,10 +1428,27 @@ export async function publishSNSMessage(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(data?.detail || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
+  return res.json()
+}
+
+// --- Bedrock ---
+
+export async function fetchBedrockModels(endpoint?: string | null): Promise<BedrockModelsResponse> {
+  return fetchJSON<BedrockModelsResponse>(buildUrl('/bedrock/models', endpoint))
+}
+
+export async function converseBedrock(
+  body: BedrockConverseRequest,
+  endpoint?: string | null,
+): Promise<BedrockConverseResponse> {
+  const url = buildUrl('/bedrock/converse', endpoint)
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1417,10 +1460,7 @@ async function postLearn<T>(path: string, body: Record<string, unknown>, endpoin
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => null)
-    throw new Error(detailMessage(data) || `${res.status}: ${res.statusText}`)
-  }
+  if (!res.ok) throw await apiErrorFrom(res)
   return res.json()
 }
 
@@ -1430,6 +1470,12 @@ export async function fetchLearnTrails(): Promise<{ trails: LearnTrailSummary[] 
 
 export async function fetchLearnTrail(trailId: string, endpoint?: string | null): Promise<LearnTrailResponse> {
   return fetchJSON<LearnTrailResponse>(buildUrl(`/learn/trails/${encodeURIComponent(trailId)}`, endpoint))
+}
+
+/** Null for emulators whose plain command works as written. */
+export async function fetchLearnCliSetup(endpoint?: string | null): Promise<LearnCliSetup | null> {
+  const data = await fetchJSON<{ cliSetup: LearnCliSetup | null }>(buildUrl('/learn/cli-setup', endpoint))
+  return data.cliSetup
 }
 
 export async function verifyLearnStep(
@@ -1461,4 +1507,185 @@ export async function setLearnVariable(
 
 export async function resetLearnProgress(trailId?: string): Promise<{ completed: Record<string, LearnCompleted> }> {
   return postLearn<{ completed: Record<string, LearnCompleted> }>('/learn/progress/reset', { trailId: trailId ?? null })
+}
+
+export async function fetchKMSKeys(endpoint?: string | null): Promise<{ keys: KMSKey[] }> {
+  return fetchJSON<{ keys: KMSKey[] }>(buildUrl('/kms/keys', endpoint))
+}
+
+export async function fetchKMSKeyDetail(id: string, endpoint?: string | null): Promise<KMSKeyDetail> {
+  return fetchJSON<KMSKeyDetail>(buildUrl(`/kms/keys/${encodeURIComponent(id)}`, endpoint))
+}
+
+export async function fetchKMSKeyPolicy(id: string, endpoint?: string | null): Promise<object> {
+  return fetchJSON<object>(buildUrl(`/kms/keys/${encodeURIComponent(id)}/policy`, endpoint))
+}
+
+export async function fetchKMSKeyGrants(id: string, endpoint?: string | null): Promise<KMSKeyGrant[]> {
+  return fetchJSON<KMSKeyGrant[]>(buildUrl(`/kms/keys/${encodeURIComponent(id)}/grants`, endpoint))
+}
+
+export async function fetchKMSKeyAliases(id: string, endpoint?: string | null): Promise<KMSKeyAlias[]> {
+  return fetchJSON<KMSKeyAlias[]>(buildUrl(`/kms/keys/${encodeURIComponent(id)}/aliases`, endpoint))
+}
+
+// --- API Explorer ---
+
+const EXPLORER_SERVICES = '/explorer/services'
+
+export async function fetchExplorerServices(): Promise<ExplorerServicesResponse> {
+  return fetchJSON<ExplorerServicesResponse>(buildUrl(EXPLORER_SERVICES))
+}
+
+export async function fetchExplorerService(service: string): Promise<ExplorerService> {
+  return fetchJSON<ExplorerService>(buildUrl(`${EXPLORER_SERVICES}/${encodeURIComponent(service)}`))
+}
+
+export async function fetchExplorerOperation(service: string, operation: string): Promise<ExplorerOperation> {
+  return fetchJSON<ExplorerOperation>(
+    buildUrl(`${EXPLORER_SERVICES}/${encodeURIComponent(service)}/operations/${encodeURIComponent(operation)}`),
+  )
+}
+
+/** The shell setup copied commands need for this endpoint's emulator, or null when they need none. */
+export async function fetchExplorerCliSetup(endpoint?: string | null): Promise<LearnCliSetup | null> {
+  const data = await fetchJSON<{ cliSetup: LearnCliSetup | null }>(buildUrl('/explorer/cli-setup', endpoint))
+  return data.cliSetup
+}
+
+/** Run an operation against the endpoint. Endpoint errors reject with an ApiError carrying the endpoint's status. */
+export async function runExplorerOperation(
+  service: string,
+  operation: string,
+  request: ExplorerRunRequest,
+  endpoint?: string | null,
+): Promise<ExplorerRunResponse> {
+  const path = `${EXPLORER_SERVICES}/${encodeURIComponent(service)}/operations/${encodeURIComponent(operation)}/run`
+  const res = await fetch(buildUrl(path, endpoint), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  if (!res.ok) throw await apiErrorFrom(res)
+  return res.json()
+}
+
+// --- Activity ---
+
+/** One LookupEvents call: a page of events, newest first. */
+export async function fetchActivityEvents(query: ActivityQuery, endpoint?: string | null): Promise<ActivityPage> {
+  const params = new URLSearchParams({ start_time: query.startTime })
+  if (query.endTime) params.set('end_time', query.endTime)
+  if (query.lookup) {
+    params.set('attribute', query.lookup.attribute)
+    params.set('value', query.lookup.value)
+  }
+  if (query.nextToken) params.set('next_token', query.nextToken)
+  return fetchJSON<ActivityPage>(buildUrl('/activity/events', endpoint, params))
+}
+
+// --- Try it ---
+
+const TRY_IT = '/try-it'
+
+export async function fetchTryItStages(
+  kind: 'rest-stage' | 'http-stage',
+  apiId: string,
+  endpoint?: string | null,
+): Promise<TryItTargets<TryItStageTarget>> {
+  const apis = kind === 'rest-stage' ? 'rest-apis' : 'http-apis'
+  return fetchJSON<TryItTargets<TryItStageTarget>>(buildUrl(`${TRY_IT}/${apis}/${encodeURIComponent(apiId)}`, endpoint))
+}
+
+export async function fetchTryItFunctionUrls(
+  functionName: string,
+  endpoint?: string | null,
+): Promise<TryItTargets<TryItFunctionUrlTarget>> {
+  return fetchJSON<TryItTargets<TryItFunctionUrlTarget>>(
+    buildUrl(`${TRY_IT}/functions/${encodeURIComponent(functionName)}`, endpoint),
+  )
+}
+
+/** Send one request to a stage or function URL, through StackPort. */
+export async function sendTryItRequest(
+  target: TryItTarget,
+  request: TryItRequest,
+  endpoint?: string | null,
+): Promise<TryItResponse> {
+  let url: string
+  if (target.kind === 'function-url') {
+    const params = new URLSearchParams()
+    if (target.qualifier) params.set('qualifier', target.qualifier)
+    url = buildUrl(`${TRY_IT}/functions/${encodeURIComponent(target.functionName)}/send`, endpoint, params)
+  } else {
+    const apis = target.kind === 'rest-stage' ? 'rest-apis' : 'http-apis'
+    url = buildUrl(
+      `${TRY_IT}/${apis}/${encodeURIComponent(target.apiId)}/stages/${encodeURIComponent(target.stage)}/send`,
+      endpoint,
+    )
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  if (!res.ok) throw await apiErrorFrom(res)
+  return res.json()
+}
+
+// --- Connection details ---
+
+export async function fetchConnectionDetails(
+  service: string,
+  resourceType: string,
+  resourceId: string,
+  endpoint?: string | null,
+): Promise<ConnectionDetailsResponse> {
+  const path = `/connection-details/${encodeURIComponent(service)}/${encodeURIComponent(resourceType)}/${encodeURIComponent(resourceId)}`
+  return fetchJSON<ConnectionDetailsResponse>(buildUrl(path, endpoint))
+}
+
+// --- Cognito ---
+
+export async function fetchCognitoUserPools(endpoint?: string | null): Promise<{ userPools: CognitoUserPool[] }> {
+  return fetchJSON<{ userPools: CognitoUserPool[] }>(buildUrl('/cognito/user-pools', endpoint))
+}
+
+export async function fetchCognitoUserPool(id: string, endpoint?: string | null): Promise<CognitoUserPoolDetail> {
+  return fetchJSON<CognitoUserPoolDetail>(buildUrl(`/cognito/user-pools/${encodeURIComponent(id)}`, endpoint))
+}
+
+export async function fetchCognitoUsers(id: string, endpoint?: string | null): Promise<{ users: CognitoUser[] }> {
+  return fetchJSON<{ users: CognitoUser[] }>(buildUrl(`/cognito/user-pools/${encodeURIComponent(id)}/users`, endpoint))
+}
+
+export async function fetchCognitoUser(id: string, username: string, endpoint?: string | null): Promise<CognitoUserDetail> {
+  return fetchJSON<CognitoUserDetail>(
+    buildUrl(`/cognito/user-pools/${encodeURIComponent(id)}/users/${encodeURIComponent(username)}`, endpoint),
+  )
+}
+
+export async function fetchCognitoGroups(id: string, endpoint?: string | null): Promise<{ groups: CognitoGroup[] }> {
+  return fetchJSON<{ groups: CognitoGroup[] }>(buildUrl(`/cognito/user-pools/${encodeURIComponent(id)}/groups`, endpoint))
+}
+
+export async function fetchCognitoGroup(id: string, name: string, endpoint?: string | null): Promise<CognitoGroupDetail> {
+  return fetchJSON<CognitoGroupDetail>(
+    buildUrl(`/cognito/user-pools/${encodeURIComponent(id)}/groups/${encodeURIComponent(name)}`, endpoint),
+  )
+}
+
+/** Failed per-client lookups keep the summary with detailsAvailable=false. Secrets are never returned. */
+export async function fetchCognitoClients(id: string, endpoint?: string | null): Promise<{ clients: CognitoUserPoolClient[] }> {
+  return fetchJSON<{ clients: CognitoUserPoolClient[] }>(
+    buildUrl(`/cognito/user-pools/${encodeURIComponent(id)}/clients`, endpoint),
+  )
+}
+
+export async function fetchCognitoIdentityPools(endpoint?: string | null): Promise<{ identityPools: CognitoIdentityPool[] }> {
+  return fetchJSON<{ identityPools: CognitoIdentityPool[] }>(buildUrl('/cognito/identity-pools', endpoint))
+}
+
+export async function fetchCognitoIdentityPool(id: string, endpoint?: string | null): Promise<CognitoIdentityPoolDetail> {
+  return fetchJSON<CognitoIdentityPoolDetail>(buildUrl(`/cognito/identity-pools/${encodeURIComponent(id)}`, endpoint))
 }

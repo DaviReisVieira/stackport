@@ -4,15 +4,38 @@ import os
 
 os.environ.setdefault("AWS_ENDPOINT_URL", "http://localhost:4566")
 
+from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import boto3
+import botocore.session
+import pytest
+from botocore.stub import Stubber
 from fastapi.testclient import TestClient
 
+from backend.aws_emulator import AwsEmulatorFilesError
 from backend.main import app
+from backend.routes import sqs as sqs_routes
 
 client = TestClient(app)
 
 QUEUE_URL = "http://localhost:4566/000000000000/test-queue"
+
+# Attribute names real SQS accepts. botocore does not reject unknown map keys
+# client-side, and emulators often store them as-is, so a misspelled name only
+# fails on AWS (InvalidAttributeName). Check against the service model instead.
+VALID_QUEUE_ATTRIBUTES = set(
+    botocore.session.get_session()
+    .get_service_model("sqs")
+    .shape_for("QueueAttributeName")
+    .enum
+)
+
+
+def assert_valid_queue_attributes(attributes):
+    unknown = set(attributes) - VALID_QUEUE_ATTRIBUTES
+    assert not unknown, f"Unknown SQS queue attribute names: {sorted(unknown)}"
 
 
 class TestListQueues:
@@ -376,6 +399,60 @@ class TestCreateQueue:
         assert attrs["DelaySeconds"] == "10"
 
     @patch("backend.routes.sqs.get_client")
+    def test_create_queue_sends_receive_wait_time_seconds(self, mock_get_client):
+        mock_sqs = MagicMock()
+        mock_get_client.return_value = mock_sqs
+        mock_sqs.exceptions.QueueDoesNotExist = type("QueueDoesNotExist", (Exception,), {})
+        mock_sqs.create_queue.return_value = {"QueueUrl": QUEUE_URL}
+        mock_sqs.get_queue_attributes.return_value = {
+            "Attributes": {"QueueArn": "arn:aws:sqs:us-east-1:000:test-queue"}
+        }
+
+        resp = client.post(
+            "/api/sqs/queues",
+            json={"queueName": "test-queue", "receiveMessageWaitTime": 10},
+        )
+        assert resp.status_code == 200
+        attrs = mock_sqs.create_queue.call_args[1]["Attributes"]
+        assert attrs["ReceiveMessageWaitTimeSeconds"] == "10"
+        assert "ReceiveMessageWaitTime" not in attrs
+
+    @patch("backend.routes.sqs.get_client")
+    def test_create_queue_attribute_names_are_valid(self, mock_get_client):
+        mock_sqs = MagicMock()
+        mock_get_client.return_value = mock_sqs
+        mock_sqs.exceptions.QueueDoesNotExist = type("QueueDoesNotExist", (Exception,), {})
+        mock_sqs.get_queue_url.side_effect = mock_sqs.exceptions.QueueDoesNotExist()
+        mock_sqs.create_queue.side_effect = [
+            {"QueueUrl": "http://localhost:4566/000000000000/orders-dlq.fifo"},
+            {"QueueUrl": "http://localhost:4566/000000000000/orders.fifo"},
+        ]
+        mock_sqs.get_queue_attributes.return_value = {
+            "Attributes": {"QueueArn": "arn:aws:sqs:us-east-1:000:orders.fifo"}
+        }
+
+        resp = client.post(
+            "/api/sqs/queues",
+            json={
+                "queueName": "orders",
+                "queueType": "FIFO",
+                "contentBasedDeduplication": True,
+                "visibilityTimeout": 60,
+                "messageRetentionPeriod": 86400,
+                "delaySeconds": 5,
+                "maximumMessageSize": 2048,
+                "receiveMessageWaitTime": 10,
+                "dlqEnabled": True,
+                "sqsManagedSseEnabled": False,
+                "kmsMasterKeyId": "alias/aws/sqs",
+            },
+        )
+        assert resp.status_code == 200
+        assert mock_sqs.create_queue.call_count == 2
+        for call in mock_sqs.create_queue.call_args_list:
+            assert_valid_queue_attributes(call[1]["Attributes"])
+
+    @patch("backend.routes.sqs.get_client")
     def test_create_queue_with_redrive_policy(self, mock_get_client):
         mock_sqs = MagicMock()
         mock_get_client.return_value = mock_sqs
@@ -590,6 +667,37 @@ class TestUpdateQueueAttributes:
         assert data["success"] is True
 
     @patch("backend.routes.sqs.get_client")
+    def test_update_queue_attributes_sends_valid_names(self, mock_get_client):
+        mock_sqs = MagicMock()
+        mock_get_client.return_value = mock_sqs
+        mock_sqs.exceptions.QueueDoesNotExist = type("QueueDoesNotExist", (Exception,), {})
+        mock_sqs.get_queue_url.return_value = {"QueueUrl": QUEUE_URL}
+
+        resp = client.put(
+            "/api/sqs/queues/test-queue/attributes",
+            json={
+                "visibilityTimeout": 90,
+                "messageRetentionPeriod": 604800,
+                "delaySeconds": 15,
+                "maximumMessageSize": 4096,
+                "receiveMessageWaitTime": 10,
+            },
+        )
+        assert resp.status_code == 200
+        mock_sqs.set_queue_attributes.assert_called_once_with(
+            QueueUrl=QUEUE_URL,
+            Attributes={
+                "VisibilityTimeout": "90",
+                "MessageRetentionPeriod": "604800",
+                "DelaySeconds": "15",
+                "MaximumMessageSize": "4096",
+                "ReceiveMessageWaitTimeSeconds": "10",
+            },
+        )
+        attrs = mock_sqs.set_queue_attributes.call_args[1]["Attributes"]
+        assert_valid_queue_attributes(attrs)
+
+    @patch("backend.routes.sqs.get_client")
     def test_update_queue_attributes_empty(self, mock_get_client):
         mock_sqs = MagicMock()
         mock_get_client.return_value = mock_sqs
@@ -745,6 +853,7 @@ class TestUpdateRedrivePolicy:
         assert resp.status_code == 200
         data = resp.json()
         assert data["success"] is True
+        assert_valid_queue_attributes(mock_sqs.set_queue_attributes.call_args[1]["Attributes"])
 
     @patch("backend.routes.sqs.get_client")
     def test_update_redrive_policy_missing_arn(self, mock_get_client):
@@ -774,3 +883,158 @@ class TestUpdateRedrivePolicy:
             },
         )
         assert resp.status_code == 422
+
+
+# --- Through a real boto3 client --------------------------------------------
+# The tests below stub the endpoint's answers on a real SQS client, so request
+# parameters, responses and errors all go through botocore as they do live.
+
+
+@pytest.fixture
+def sqs_stub(monkeypatch) -> Iterator[Stubber]:
+    sqs = boto3.client(
+        "sqs",
+        region_name="us-east-1",
+        endpoint_url="http://localhost:4566",
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+    monkeypatch.setattr(sqs_routes, "get_client", lambda service_name, **_kwargs: sqs)
+    with Stubber(sqs) as stubber:
+        yield stubber
+        stubber.assert_no_pending_responses()
+
+
+class TestQueueDetailFromTheEndpoint:
+    def test_reports_the_receive_wait_time(self, sqs_stub):
+        # Edit settings starts its form from the detail: without the wait time
+        # it sent 0, turning long polling off whenever any setting was saved.
+        sqs_stub.add_response("get_queue_url", {"QueueUrl": QUEUE_URL}, {"QueueName": "test-queue"})
+        sqs_stub.add_response(
+            "get_queue_attributes",
+            {"Attributes": {"QueueArn": "arn:aws:sqs:us-east-1:000000000000:test-queue", "ReceiveMessageWaitTimeSeconds": "10"}},
+            {"QueueUrl": QUEUE_URL, "AttributeNames": ["All"]},
+        )
+        sqs_stub.add_response("list_queue_tags", {"Tags": {}}, {"QueueUrl": QUEUE_URL})
+
+        resp = client.get("/api/sqs/queues/test-queue")
+        assert resp.status_code == 200
+        assert resp.json()["receiveMessageWaitTime"] == 10
+
+
+class TestSendMessageValidation:
+    """Malformed messages are refused before anything reaches the endpoint."""
+
+    @pytest.mark.parametrize(
+        ("attributes", "bad_field"),
+        [
+            # AWS's own casing: the attribute used to arrive with an empty value
+            # (AWS Emulator answered a 500, moto stored an empty attribute).
+            ({"priority": {"DataType": "String", "StringValue": "high"}}, "StringValue"),
+            ({"priority": {"dataType": "String", "stringValue": ""}}, "stringValue"),
+            # The route only sends string values, so a binary attribute can't work.
+            ({"payload": {"dataType": "Binary", "stringValue": "aGk="}}, "dataType"),
+        ],
+    )
+    def test_invalid_message_attributes(self, sqs_stub, attributes, bad_field):
+        resp = client.post(
+            "/api/sqs/queues/test-queue/messages",
+            json={"messageBody": "x", "messageAttributes": attributes},
+        )
+        assert resp.status_code == 422
+        (name,) = attributes
+        assert ["body", "messageAttributes", name, bad_field] in [err["loc"] for err in resp.json()["detail"]]
+
+    def test_unknown_top_level_field(self, sqs_stub):
+        # Dropping it silently sent the message without its attributes.
+        resp = client.post(
+            "/api/sqs/queues/test-queue/messages",
+            json={"messageBody": "x", "MessageAttributes": {"priority": {"DataType": "String", "StringValue": "high"}}},
+        )
+        assert resp.status_code == 422
+        assert ["body", "MessageAttributes"] in [err["loc"] for err in resp.json()["detail"]]
+
+    def test_valid_message_attributes_are_sent(self, sqs_stub):
+        sqs_stub.add_response("get_queue_url", {"QueueUrl": QUEUE_URL})
+        sqs_stub.add_response(
+            "send_message",
+            {"MessageId": "m-1", "MD5OfMessageBody": "md5"},
+            {
+                "QueueUrl": QUEUE_URL,
+                "MessageBody": "x",
+                "MessageAttributes": {
+                    "priority": {"DataType": "String", "StringValue": "high"},
+                    "attempt": {"DataType": "Number.int", "StringValue": "2"},
+                },
+            },
+        )
+        resp = client.post(
+            "/api/sqs/queues/test-queue/messages",
+            json={
+                "messageBody": "x",
+                "messageAttributes": {
+                    "priority": {"stringValue": "high"},
+                    "attempt": {"dataType": "Number.int", "stringValue": "2"},
+                },
+            },
+        )
+        assert resp.status_code == 200
+
+
+ENDPOINT_ERROR = "Value 10 for parameter MessageRetentionPeriod is invalid."
+
+# (method, path, body, the operation the endpoint refuses). All but the first
+# two look the queue URL up first.
+SQS_CALLS = [
+    ("GET", "/api/sqs/queues", None, "list_queues"),
+    ("POST", "/api/sqs/queues", {"queueName": "q"}, "create_queue"),
+    ("GET", "/api/sqs/queues/q", None, "get_queue_attributes"),
+    ("POST", "/api/sqs/queues/q/messages", {"messageBody": "x"}, "send_message"),
+    ("GET", "/api/sqs/queues/q/messages", None, "receive_message"),
+    ("DELETE", "/api/sqs/queues/q/messages?receipt_handle=rh", None, "delete_message"),
+    ("POST", "/api/sqs/queues/q/purge", None, "purge_queue"),
+    ("DELETE", "/api/sqs/queues/q", None, "delete_queue"),
+    ("PUT", "/api/sqs/queues/q/attributes", {"messageRetentionPeriod": 10}, "set_queue_attributes"),
+    ("POST", "/api/sqs/queues/q/messages/batch", {"entries": [{"id": "1", "messageBody": "x"}]}, "send_message_batch"),
+    ("DELETE", "/api/sqs/queues/q/messages/batch", {"receiptHandles": ["rh"]}, "delete_message_batch"),
+    (
+        "PUT",
+        "/api/sqs/queues/q/redrive-policy",
+        {"deadLetterTargetArn": "arn:aws:sqs:us-east-1:000000000000:dlq", "maxReceiveCount": 3},
+        "set_queue_attributes",
+    ),
+]
+
+
+class TestEndpointErrors:
+    @pytest.mark.parametrize(("method", "path", "body", "operation"), SQS_CALLS)
+    def test_the_endpoints_4xx_is_the_answer(self, sqs_stub, method, path, body, operation):
+        """A request the endpoint refuses is a 4xx with its message, not a StackPort 500."""
+        if operation not in ("list_queues", "create_queue"):
+            sqs_stub.add_response("get_queue_url", {"QueueUrl": QUEUE_URL})
+        sqs_stub.add_client_error(
+            operation, service_error_code="InvalidParameterValue", service_message=ENDPOINT_ERROR, http_status_code=400
+        )
+
+        resp = client.request(method, path, json=body)
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == ENDPOINT_ERROR
+        assert resp.json()["error"]["code"] == "InvalidParameterValue"
+
+    def test_a_missing_queue_is_still_a_404(self, sqs_stub):
+        sqs_stub.add_client_error("get_queue_url", service_error_code="QueueDoesNotExist", http_status_code=400)
+        resp = client.post("/api/sqs/queues/q/messages", json={"messageBody": "x"})
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Queue q not found"
+
+    @pytest.mark.parametrize(("method", "path", "body"), [call[:3] for call in SQS_CALLS])
+    def test_unreadable_aws_emulator_files(self, monkeypatch, method, path, body):
+        """Building the client can fail too: that is a credentials problem with a hint, not a bare 500."""
+
+        def get_client(service_name, **_kwargs):
+            raise AwsEmulatorFilesError(Path("/home/me/.aws/emulator/9297/emulator_credentials"), "permission denied")
+
+        monkeypatch.setattr(sqs_routes, "get_client", get_client)
+        resp = client.request(method, path, json=body)
+        assert resp.status_code == 401
+        assert resp.json()["error"]["kind"] == "credentials"

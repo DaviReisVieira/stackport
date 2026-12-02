@@ -147,7 +147,7 @@ class TestS3EndpointParam:
         mock_s3.list_buckets.return_value = {"Buckets": []}
 
         client.get("/api/s3/buckets?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("s3", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("s3", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
     @patch("backend.routes.s3.get_client")
     def test_list_objects_with_endpoint(self, mock_get_client, client):
@@ -158,7 +158,7 @@ class TestS3EndpointParam:
         paginator.paginate.return_value = [{"CommonPrefixes": [], "Contents": []}]
 
         client.get("/api/s3/buckets/test-bucket/objects?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("s3", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("s3", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestDynamoDBEndpointParam:
@@ -171,7 +171,7 @@ class TestDynamoDBEndpointParam:
         mock_ddb.list_tables.return_value = {"TableNames": []}
 
         client.get("/api/dynamodb/tables?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("dynamodb", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("dynamodb", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestSQSEndpointParam:
@@ -184,7 +184,7 @@ class TestSQSEndpointParam:
         mock_sqs.list_queues.return_value = {}
 
         client.get("/api/sqs/queues?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("sqs", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("sqs", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestLambdaEndpointParam:
@@ -197,7 +197,7 @@ class TestLambdaEndpointParam:
         mock_lambda.list_functions.return_value = {"Functions": []}
 
         client.get("/api/lambda/functions?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("lambda", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("lambda", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestIAMEndpointParam:
@@ -207,10 +207,10 @@ class TestIAMEndpointParam:
     def test_list_roles_with_endpoint(self, mock_get_client, client):
         mock_iam = MagicMock()
         mock_get_client.return_value = mock_iam
-        mock_iam.list_roles.return_value = {"Roles": []}
+        mock_iam.get_paginator.return_value.paginate.return_value = [{"Roles": []}]
 
         client.get("/api/iam/roles?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("iam", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("iam", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestEC2EndpointParam:
@@ -223,7 +223,7 @@ class TestEC2EndpointParam:
         mock_ec2.describe_instances.return_value = {"Reservations": []}
 
         client.get("/api/ec2/instances?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("ec2", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("ec2", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestLogsEndpointParam:
@@ -236,7 +236,7 @@ class TestLogsEndpointParam:
         mock_logs.describe_log_groups.return_value = {"logGroups": []}
 
         client.get("/api/logs/groups?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("logs", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("logs", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestSecretsManagerEndpointParam:
@@ -249,7 +249,7 @@ class TestSecretsManagerEndpointParam:
         mock_sm.list_secrets.return_value = {"SecretList": []}
 
         client.get("/api/secretsmanager/secrets?endpoint=http://other:4566")
-        mock_get_client.assert_called_with("secretsmanager", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None)
+        mock_get_client.assert_called_with("secretsmanager", endpoint_url="http://other:4566", region=None, auth_type="default", auth_profile=None, auth_access_key_id=None, auth_secret_access_key=None, tls_verify=True, ca_bundle=None)
 
 
 class TestEndpointsRoute:
@@ -301,26 +301,29 @@ class TestConnectionManagerEndpointTracking:
 
         mgr = ConnectionManager()
         assert len(mgr.active_connections) == 0
-        assert mgr.get_active_endpoints() == set()
+        assert mgr.subscribers_by_scope() == ({}, [])
 
     @pytest.mark.anyio
-    async def test_broadcast_to_specific_endpoint(self):
+    async def test_send_to_nobody(self):
         from backend.websocket import ConnectionManager
 
         mgr = ConnectionManager()
-        await mgr.broadcast_to_endpoint("http://a:4566", {"type": "stats", "data": {}})
+        await mgr.send_to([], {"type": "stats", "data": {}})
 
     def test_set_endpoint_updates_tracking(self):
         from backend.websocket import ConnectionManager
 
         mgr = ConnectionManager()
         mock_ws = MagicMock()
-        mgr.active_connections[mock_ws] = "http://default:4566"
+        mgr.active_connections[mock_ws] = None
         mgr.set_endpoint(mock_ws, "http://other:4566")
         assert mgr.active_connections[mock_ws] == "http://other:4566"
-        assert "http://other:4566" in mgr.get_active_endpoints()
+        groups, _ = mgr.subscribers_by_scope()
+        ((ep, sockets),) = groups.values()
+        assert ep.url == "http://other:4566"
+        assert sockets == [mock_ws]
 
-    def test_get_active_endpoints_returns_unique(self):
+    def test_subscribers_with_the_same_endpoint_share_a_scope(self):
         from backend.websocket import ConnectionManager
 
         mgr = ConnectionManager()
@@ -328,5 +331,6 @@ class TestConnectionManagerEndpointTracking:
         mgr.active_connections[ws1] = "http://a:4566"
         mgr.active_connections[ws2] = "http://a:4566"
         mgr.active_connections[ws3] = "http://b:4566"
-        endpoints = mgr.get_active_endpoints()
-        assert endpoints == {"http://a:4566", "http://b:4566"}
+        groups, _ = mgr.subscribers_by_scope()
+        assert sorted(ep.url for ep, _ in groups.values()) == ["http://a:4566", "http://b:4566"]
+        assert sorted(len(sockets) for _, sockets in groups.values()) == [1, 2]

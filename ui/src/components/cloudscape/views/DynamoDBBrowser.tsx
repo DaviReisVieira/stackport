@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useCollection } from '@cloudscape-design/collection-hooks'
 import Alert from '@cloudscape-design/components/alert'
@@ -28,6 +28,7 @@ import {
   batchWriteDynamoDBItems,
   createDynamoDBTable,
   deleteDynamoDBItem,
+  fetchDynamoDBItemCount,
   fetchDynamoDBItems,
   fetchDynamoDBTable,
   fetchDynamoDBTables,
@@ -40,6 +41,7 @@ import type { DynamoDBItem, DynamoDBTable, DynamoDBTableDetail } from '@/lib/typ
 import { dynamoItemToPlainMap, extractKeyDynamo, hasUnsafePlainTypes, plainItemToDynamoMap } from '@/lib/dynamodb-marshal'
 import { useEndpoint } from '@/hooks/useEndpoint'
 import { useFetch } from '@/hooks/useFetch'
+import { useHealth } from '@/hooks/useHealth'
 
 const SORT_OPERATORS = ['=', '<', '<=', '>', '>=', 'BEGINS_WITH'].map((op) => ({ value: op, label: op }))
 const PAGE_SIZES = [25, 50, 100].map((n) => ({ value: String(n), label: `${n} items` }))
@@ -363,6 +365,7 @@ function ItemsPanel({ detail }: { detail: DynamoDBTableDetail }) {
             id: 'actions',
             header: '',
             width: 140,
+            minWidth: 140,
             cell: (item: DynamoDBItem) => (
               <SpaceBetween direction="horizontal" size="xs">
                 <Button variant="inline-link" onClick={() => setEditor({ mode: 'edit', item: item as Record<string, unknown>, format: 'dynamodb' })}>
@@ -404,13 +407,89 @@ function ItemsPanel({ detail }: { detail: DynamoDBTableDetail }) {
   )
 }
 
+/**
+ * The table's item count, counted on request with a scan, like the console's "Get live item count".
+ * DescribeTable's figures are approximate: AWS refreshes them about every six hours, and some
+ * emulators always report 0.
+ *
+ * On AWS the scan reads, and bills, every item, so it starts only once confirmed. Until health
+ * says the endpoint is a local emulator, it's treated as AWS.
+ */
+function LiveItemCount({ tableName }: { tableName: string }) {
+  const { activeEndpoint } = useEndpoint()
+  const { data: health } = useHealth()
+  const [count, setCount] = useState<number | null>(null)
+  const [counting, setCounting] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+
+  const countItems = async () => {
+    setConfirming(false)
+    setCounting(true)
+    try {
+      const data = await fetchDynamoDBItemCount(tableName, activeEndpoint)
+      setCount(data.count)
+    } catch (err) {
+      toast.error(`Could not count items: ${err}`)
+    } finally {
+      setCounting(false)
+    }
+  }
+  const requestCount = () => {
+    if (health?.connection_type === 'local') void countItems()
+    else setConfirming(true)
+  }
+
+  return (
+    <>
+      <SpaceBetween size="xxs">
+        {count === null ? (
+          <Button onClick={requestCount} loading={counting}>
+            Get live item count
+          </Button>
+        ) : (
+          <SpaceBetween direction="horizontal" size="xs" alignItems="center">
+            <span>{count}</span>
+            <Button variant="inline-icon" iconName="refresh" ariaLabel="Count items again" onClick={requestCount} loading={counting} />
+          </SpaceBetween>
+        )}
+        <Box variant="small">DynamoDB updates the approximate figures about every six hours. Counting scans the whole table.</Box>
+      </SpaceBetween>
+      {confirming && (
+        <Modal
+          visible
+          onDismiss={() => setConfirming(false)}
+          header="Get live item count"
+          footer={
+            <Box float="right">
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button variant="link" onClick={() => setConfirming(false)}>
+                  Cancel
+                </Button>
+                <Button variant="primary" onClick={countItems}>
+                  Start scan
+                </Button>
+              </SpaceBetween>
+            </Box>
+          }
+        >
+          Counting scans every item in {tableName} and consumes read capacity on your AWS account, which is billed like
+          any other read. On a large table it can take a while.
+        </Modal>
+      )}
+    </>
+  )
+}
+
 function TableDetailView({ tableName, onBack }: { tableName: string; onBack: () => void }) {
   const { activeEndpoint } = useEndpoint()
   const fetcher = useCallback(() => fetchDynamoDBTable(tableName, activeEndpoint), [tableName, activeEndpoint])
   const { data: detail, loading, error, refresh } = useFetch<DynamoDBTableDetail>(fetcher)
+  // Tags once the table has loaded: for a table that doesn't exist, the error above says so once
+  const loadedName = detail?.name
   const tagsFetcher = useCallback(
-    () => fetchResourceTags('dynamodb', 'tables', tableName, activeEndpoint),
-    [tableName, activeEndpoint],
+    () =>
+      loadedName ? fetchResourceTags('dynamodb', 'tables', loadedName, activeEndpoint) : Promise.resolve({ tags: {} }),
+    [loadedName, activeEndpoint],
   )
   const { data: tagsData } = useFetch<{ tags: Record<string, string> }>(tagsFetcher)
 
@@ -424,13 +503,15 @@ function TableDetailView({ tableName, onBack }: { tableName: string; onBack: () 
   }
   if (!detail) return null
 
-  const overview: Array<[string, string]> = [
+  const overview: Array<[string, ReactNode]> = [
     ['Status', detail.status],
     ['Partition key', detail.partition_key ? `${detail.partition_key} (${detail.partition_key_type})` : '—'],
     ['Sort key', detail.sort_key ? `${detail.sort_key} (${detail.sort_key_type})` : '—'],
     ['Billing mode', detail.billing_mode],
-    ['Item count', String(detail.item_count)],
-    ['Size', formatBytes(detail.size_bytes)],
+    ['Item count (approximate)', String(detail.item_count)],
+    ['Size (approximate)', formatBytes(detail.size_bytes)],
+    // Keyed so another endpoint or table starts without the previous count
+    ['Live item count', <LiveItemCount key={`${activeEndpoint}/${detail.name}`} tableName={detail.name} />],
     ['Global secondary indexes', String(detail.global_secondary_indexes.length)],
     ['Local secondary indexes', String(detail.local_secondary_indexes.length)],
     ['Created', detail.created ? new Date(detail.created).toLocaleString() : '—'],
@@ -766,13 +847,13 @@ export function CloudscapeDynamoDBBrowser() {
           },
           {
             id: 'items',
-            header: 'Items',
+            header: 'Items (approximate)',
             sortingField: 'item_count',
             cell: (t) => t.item_count,
           },
           {
             id: 'size',
-            header: 'Size',
+            header: 'Size (approximate)',
             sortingField: 'size_bytes',
             cell: (t) => formatBytes(t.size_bytes),
           },

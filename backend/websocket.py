@@ -5,13 +5,16 @@ import functools
 import json
 import logging
 import time
+from collections import defaultdict
+from dataclasses import dataclass
 
 from fastapi import WebSocket, WebSocketDisconnect
 
 from backend.aws_client import get_client
-from backend.config import endpoint_store, STACKPORT_SERVICES
-from backend.routes.logs import _epoch_millis_to_iso
-from backend.routes.stats import _probe_service, _start_time
+from backend.connection import EndpointInfo, InvalidEndpointUrl
+from backend.routes.common import UnknownEndpoint, endpoint_info_for
+from backend.routes.logs import serialize_log_event
+from backend.routes.stats import collect_stats
 
 logger = logging.getLogger(__name__)
 
@@ -19,111 +22,129 @@ TAIL_POLL_SECONDS = 1.0
 
 
 class ConnectionManager:
-    """Manages active WebSocket connections with per-endpoint subscriptions."""
+    """Manages active WebSocket connections and the endpoint each one follows.
+
+    A subscription is the endpoint the client named (a saved endpoint's name, a
+    direct URL, or None for the default), not a URL: two saved endpoints can
+    share a URL with different auth or TLS settings. The probe loop resolves it
+    again every cycle, so an edited endpoint is followed under its new settings.
+    """
 
     def __init__(self):
         self.active_connections: dict[WebSocket, str | None] = {}
+        # Followed a name that is no longer saved: no stats until they subscribe again.
+        self.suspended: set[WebSocket] = set()
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
-        self.active_connections[websocket] = endpoint_store.get_default_url()
+        self.active_connections[websocket] = None
         logger.debug("WebSocket client connected (%d total)", len(self.active_connections))
 
     def disconnect(self, websocket: WebSocket):
         self.active_connections.pop(websocket, None)
+        self.suspended.discard(websocket)
         logger.debug("WebSocket client disconnected (%d remaining)", len(self.active_connections))
 
-    def set_endpoint(self, websocket: WebSocket, endpoint_url: str | None):
+    def set_endpoint(self, websocket: WebSocket, endpoint: str | None):
         if websocket in self.active_connections:
-            self.active_connections[websocket] = endpoint_url
+            self.active_connections[websocket] = endpoint
+            self.suspended.discard(websocket)
 
-    def get_active_endpoints(self) -> set[str | None]:
-        return set(self.active_connections.values())
+    def suspend(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.suspended.add(websocket)
 
-    async def broadcast_to_endpoint(self, endpoint_url: str | None, message: dict):
+    def subscribers_by_scope(
+        self,
+    ) -> tuple[dict[str, tuple[EndpointInfo, list[WebSocket]]], list[tuple[WebSocket, str]]]:
+        """Group connections by the endpoint settings they resolve to right now.
+
+        Returns the groups, and the connections whose endpoint no longer
+        resolves with the reason. Suspended connections are in neither.
+        """
+        groups: dict[str, tuple[EndpointInfo, list[WebSocket]]] = {}
+        unresolved: list[tuple[WebSocket, str]] = []
+        for ws, endpoint in list(self.active_connections.items()):
+            if ws in self.suspended:
+                continue
+            try:
+                ep = endpoint_info_for(endpoint, strict=True)
+            except (InvalidEndpointUrl, UnknownEndpoint) as exc:
+                unresolved.append((ws, str(exc)))
+                continue
+            except Exception:
+                logger.warning("Could not resolve endpoint %r for a client", endpoint, exc_info=True)
+                continue
+            groups.setdefault(ep.cache_scope(), (ep, []))[1].append(ws)
+        return groups, unresolved
+
+    def watchers_of(self, scope: str) -> list[WebSocket]:
+        """Connections following this scope right now, whatever they followed when a probe began."""
+        groups, _ = self.subscribers_by_scope()
+        return groups[scope][1] if scope in groups else []
+
+    async def send_to(self, websockets: list[WebSocket], message: dict):
         data = json.dumps(message)
-        for ws, ep in list(self.active_connections.items()):
-            if ep == endpoint_url:
-                try:
-                    await ws.send_text(data)
-                except Exception:
-                    logger.debug("Failed to send to client, removing", exc_info=True)
-                    self.active_connections.pop(ws, None)
-
-    async def broadcast_to_all(self, message: dict):
-        """Broadcast a message to all connected clients."""
-        data = json.dumps(message)
-        for ws in list(self.active_connections.keys()):
+        for ws in websockets:
             try:
                 await ws.send_text(data)
             except Exception:
                 logger.debug("Failed to send to client, removing", exc_info=True)
-                self.active_connections.pop(ws, None)
+                self.disconnect(ws)
+
+    async def broadcast_to_all(self, message: dict):
+        """Broadcast a message to all connected clients."""
+        await self.send_to(list(self.active_connections), message)
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    url: str | None
+    stats: dict
 
 
 manager = ConnectionManager()
-_last_stats_by_endpoint: dict[str | None, dict] = {}
+# Latest stats per EndpointInfo.cache_scope(), so saved endpoints that share a URL stay apart.
+_last_stats_by_scope: dict[str, _Snapshot] = {}
+# Bumped when endpoints at a URL are edited or deleted: a probe that began before
+# that is using settings that no longer exist, so its result is thrown away.
+_invalidations: defaultdict[str | None, int] = defaultdict(int)
 
 
-def _find_entry_for_url(url: str | None) -> dict | None:
-    """Find the endpoint entry matching a given URL."""
-    all_eps = endpoint_store.list_all()
-    for entry in all_eps.values():
-        if entry["url"] == url:
-            return entry
-    return None
+async def _probe_scope(scope: str, ep: EndpointInfo):
+    invalidations = _invalidations[ep.url]
+    try:
+        stats = await asyncio.get_running_loop().run_in_executor(None, collect_stats, ep)
+        if _invalidations[ep.url] != invalidations:
+            return
+        _last_stats_by_scope[scope] = _Snapshot(ep.url, stats)
+        await manager.send_to(manager.watchers_of(scope), {"type": "stats", "data": stats})
+    except Exception:
+        logger.warning("Error in probe loop for endpoint %s", ep.url, exc_info=True)
+
+
+async def probe_once():
+    """Probe each endpoint someone is watching once, all at the same time, and send the stats to its watchers."""
+    groups, unresolved = manager.subscribers_by_scope()
+    for ws, reason in unresolved:
+        manager.suspend(ws)
+        await manager.send_to([ws], {"type": "error", "message": reason})
+
+    await asyncio.gather(*(_probe_scope(scope, ep) for scope, (ep, _) in groups.items()))
+
+    # Nobody is watching these any more (disconnected, switched, or the endpoint was edited)
+    for scope in set(_last_stats_by_scope) - set(groups):
+        del _last_stats_by_scope[scope]
 
 
 async def probe_loop():
-    """Background task: probe services for each active endpoint and broadcast."""
+    """Background task: probe the watched endpoints every couple of seconds."""
     while True:
         await asyncio.sleep(2)
-
-        if not manager.active_connections:
-            continue
-
-        active_endpoints = manager.get_active_endpoints()
-
-        for endpoint_url in active_endpoints:
-            try:
-                loop = asyncio.get_event_loop()
-                enabled = [s.strip() for s in STACKPORT_SERVICES.split(",") if s.strip()]
-
-                entry = _find_entry_for_url(endpoint_url)
-                region = entry.get("region") if entry else None
-                auth_kwargs = {
-                    "auth_type": entry.get("auth_type", "default") if entry else "default",
-                    "auth_profile": entry.get("auth_profile") if entry else None,
-                    "auth_access_key_id": entry.get("auth_access_key_id") if entry else None,
-                    "auth_secret_access_key": entry.get("auth_secret_access_key") if entry else None,
-                }
-                tasks = [loop.run_in_executor(None, functools.partial(_probe_service, svc, endpoint_url, region, **auth_kwargs)) for svc in enabled]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-
-                services = {}
-                total = 0
-                for result in results:
-                    if isinstance(result, Exception):
-                        logger.debug("Probe failed: %s", result)
-                        continue
-                    svc_name, svc_data = result
-                    services[svc_name] = svc_data
-                    total += sum(svc_data.get("resources", {}).values())
-
-                sorted_services = dict(sorted(services.items()))
-                stats = {
-                    "services": sorted_services,
-                    "total_resources": total,
-                    "uptime_seconds": round(time.time() - _start_time, 1),
-                }
-                _last_stats_by_endpoint[endpoint_url] = stats
-                await manager.broadcast_to_endpoint(endpoint_url, {"type": "stats", "data": stats})
-            except Exception:
-                logger.warning("Error in probe loop for endpoint %s", endpoint_url, exc_info=True)
-
-
-def _resolve_endpoint(name_or_url: str | None) -> str | None:
-    return endpoint_store.resolve(name_or_url)
+        try:
+            await probe_once()
+        except Exception:
+            logger.warning("Probe cycle failed", exc_info=True)
 
 
 async def websocket_endpoint(websocket: WebSocket):
@@ -134,34 +155,42 @@ async def websocket_endpoint(websocket: WebSocket):
             data = await websocket.receive_text()
             try:
                 msg = json.loads(data)
+                if not isinstance(msg, dict):
+                    continue
                 msg_type = msg.get("type")
                 if msg_type == "subscribe":
-                    current_ep = _resolve_endpoint(msg.get("endpoint"))
-                    manager.set_endpoint(websocket, current_ep)
-                    cached = _last_stats_by_endpoint.get(current_ep)
-                    if cached:
-                        await websocket.send_text(json.dumps({"type": "stats", "data": cached}))
-                    logger.debug("Client subscribed to endpoint: %s", current_ep)
+                    endpoint = msg.get("endpoint")
+                    if endpoint is not None and not isinstance(endpoint, str):
+                        await websocket.send_text(
+                            json.dumps({"type": "error", "message": "The endpoint must be a saved endpoint's name or a URL."})
+                        )
+                        continue
+                    try:
+                        ep = endpoint_info_for(endpoint, strict=True)
+                    except UnknownEndpoint as exc:
+                        manager.suspend(websocket)
+                        await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+                        continue
+                    manager.set_endpoint(websocket, endpoint)
+                    snapshot = _last_stats_by_scope.get(ep.cache_scope())
+                    if snapshot:
+                        await websocket.send_text(json.dumps({"type": "stats", "data": snapshot.stats}))
+                    logger.debug("Client subscribed to endpoint: %s", ep.url)
                 elif msg_type == "unsubscribe":
                     logger.debug("Client unsubscribed from: %s", msg.get("services"))
             except json.JSONDecodeError:
                 pass
+            except InvalidEndpointUrl as exc:
+                await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket)
 
 
 def _client_kwargs_for(endpoint_name_or_url: str | None) -> dict:
-    """Build get_client kwargs (endpoint URL, region, auth) for an endpoint name or URL."""
-    url = endpoint_store.resolve(endpoint_name_or_url)
-    entry = _find_entry_for_url(url)
-    return {
-        "endpoint_url": url,
-        "region": entry.get("region") if entry else None,
-        "auth_type": entry.get("auth_type", "default") if entry else "default",
-        "auth_profile": entry.get("auth_profile") if entry else None,
-        "auth_access_key_id": entry.get("auth_access_key_id") if entry else None,
-        "auth_secret_access_key": entry.get("auth_secret_access_key") if entry else None,
-    }
+    """Build get_client kwargs (endpoint URL, region, auth, TLS) for an endpoint name or URL."""
+    return endpoint_info_for(endpoint_name_or_url).client_kwargs()
 
 
 def _fetch_new_events(
@@ -198,16 +227,7 @@ def _fetch_new_events(
         logger.debug("Tail fetch failed for %s/%s", group, stream, exc_info=True)
         return []
 
-    return [
-        {
-            "timestamp": _epoch_millis_to_iso(event["timestamp"]),
-            "timestamp_millis": event["timestamp"],
-            "message": event["message"],
-            "ingestion_time": _epoch_millis_to_iso(event.get("ingestionTime")),
-            "event_id": event.get("eventId", ""),
-        }
-        for event in raw
-    ]
+    return [serialize_log_event(event) for event in raw]
 
 
 async def logs_tail_endpoint(websocket: WebSocket):
@@ -236,7 +256,12 @@ async def logs_tail_endpoint(websocket: WebSocket):
 
         filter_pattern = cfg.get("filterPattern") or ""
         since = int(cfg.get("since") or time.time() * 1000)
-        client_kwargs = _client_kwargs_for(cfg.get("endpoint"))
+        try:
+            client_kwargs = _client_kwargs_for(cfg.get("endpoint"))
+        except InvalidEndpointUrl as exc:
+            await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+            await websocket.close()
+            return
 
         stop = asyncio.Event()
 
@@ -285,5 +310,10 @@ async def broadcast_endpoints_changed():
 
 
 def remove_endpoint_from_stats(endpoint_url: str | None):
-    """Remove an endpoint from the stats cache when it's deleted."""
-    _last_stats_by_endpoint.pop(endpoint_url, None)
+    """Drop the stats kept for every endpoint at this URL, when one is edited or deleted.
+
+    A saved endpoint that shares the URL is probed again on the next cycle.
+    """
+    _invalidations[endpoint_url] += 1
+    for scope in [scope for scope, snapshot in _last_stats_by_scope.items() if snapshot.url == endpoint_url]:
+        del _last_stats_by_scope[scope]
