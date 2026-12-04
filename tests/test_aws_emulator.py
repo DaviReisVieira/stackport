@@ -166,5 +166,6 @@ class TestReadCredentials:
 
 
 def test_display_path_uses_tilde():
-    assert aws_emulator.display_path(Path.home() / ".aws" / "emulator" / "9297") == "~/.aws/emulator/9297"
-    assert aws_emulator.display_path(Path("/srv/emulator")) == "/srv/emulator"
+    # With the platform's own separators: ~\.aws\emulator\9297 on Windows.
+    assert aws_emulator.display_path(Path.home() / ".aws" / "emulator" / "9297") == str(Path("~/.aws/emulator/9297"))
+    assert aws_emulator.display_path(Path("/srv/emulator")) == str(Path("/srv/emulator"))
