@@ -38,7 +38,7 @@ import {
   updateDynamoDBItem,
 } from '@/lib/api'
 import type { DynamoDBItem, DynamoDBTable, DynamoDBTableDetail } from '@/lib/types'
-import { dynamoItemToPlainMap, extractKeyDynamo, plainItemToDynamoMap } from '@/lib/dynamodb-marshal'
+import { dynamoItemToPlainMap, extractKeyDynamo, hasUnsafePlainTypes, plainItemToDynamoMap } from '@/lib/dynamodb-marshal'
 import { useEndpoint } from '@/hooks/useEndpoint'
 import { useFetch } from '@/hooks/useFetch'
 import { useHealth } from '@/hooks/useHealth'
@@ -85,13 +85,15 @@ function ItemEditorModal({
   onDone: () => void
 }) {
   const { activeEndpoint } = useEndpoint()
-  const [format, setFormat] = useState<'plain' | 'dynamodb'>('plain')
-  // Items from the API are DynamoDB-typed; show them as plain JSON first (like the AWS console).
+  const startsUnsafe = initialFormat === 'dynamodb' && hasUnsafePlainTypes(initialItem)
+  const [format, setFormat] = useState<'plain' | 'dynamodb'>(startsUnsafe ? 'dynamodb' : 'plain')
+  // Items from the API are DynamoDB-typed; show them as plain JSON first (like the AWS console),
+  // unless they have a set, binary or a number plain JSON can't hold exactly. Those open in DynamoDB JSON.
   const initialPlain = useMemo(
     () => JSON.stringify(initialFormat === 'dynamodb' ? dynamoItemToPlainMap(initialItem) : initialItem, null, 2),
     [initialItem, initialFormat],
   )
-  const [text, setText] = useState(initialPlain)
+  const [text, setText] = useState(() => (startsUnsafe ? JSON.stringify(initialItem, null, 2) : initialPlain))
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
@@ -154,6 +156,17 @@ function ItemEditorModal({
       >
         <FormField label="Item JSON" errorText={error ?? undefined} stretch>
           <SpaceBetween size="xs">
+            {startsUnsafe && format === 'dynamodb' && (
+              <Alert type="info">
+                This item has a set, binary, or a number plain JSON can't hold exactly. Showing DynamoDB JSON
+                so saving doesn't change its type or precision.
+              </Alert>
+            )}
+            {startsUnsafe && format === 'plain' && (
+              <Alert type="warning">
+                Saving from Plain JSON will store sets as lists, binary as text and round long numbers.
+              </Alert>
+            )}
             <SegmentedControl
               selectedId={format}
               onChange={({ detail }) => switchFormat(detail.selectedId as 'plain' | 'dynamodb')}
