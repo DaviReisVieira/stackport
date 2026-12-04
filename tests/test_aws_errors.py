@@ -1,5 +1,6 @@
 """Classifying boto3 failures by what fixes them."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from botocore.exceptions import (
 from fastapi import HTTPException
 
 from backend.aws_client import get_client
-from backend.aws_emulator import AwsEmulatorFilesError
+from backend.aws_emulator import AwsEmulatorFilesError, display_path
 from backend.aws_errors import ErrorKind, classify, classify_one
 from tests.fake_endpoint import FakeEndpoint, RecordedRequest, ministack_s3_fallback, s3_error
 
@@ -112,7 +113,7 @@ class TestTransportErrors:
     def test_unreadable_emulator_files(self):
         result = classify(AwsEmulatorFilesError(Path.home() / ".aws/emulator/9297/emulator_credentials", "permission denied"))
         assert result.kind is ErrorKind.CREDENTIALS
-        assert "~/.aws/emulator/9297" in result.message
+        assert str(Path("~/.aws/emulator/9297/emulator_credentials")) in result.message
 
 
 def delete_marker_version(request: RecordedRequest):
@@ -207,7 +208,8 @@ def test_hints_name_the_configured_emulator_folder(monkeypatch, tmp_path):
 
     monkeypatch.setattr(config, "STACKPORT_AWS_EMULATOR_DIR", tmp_path / "emu")
     result = classify(client_error("AccessDenied", "Sign the request with the emulator credentials", 403))
-    assert str(tmp_path / "emu") in result.hint
+    # On Windows the temporary folder is inside the home folder, so it shows as ~\...
+    assert f"{display_path(tmp_path / 'emu' / '<port>')}{os.sep} when it can see" in result.hint
     monkeypatch.setattr(config, "STACKPORT_AWS_EMULATOR_DIR", None)
     tls = classify(SSLError(endpoint_url="https://x", error="certificate verify failed"))
     assert "STACKPORT_AWS_EMULATOR_DIR" in tls.hint
