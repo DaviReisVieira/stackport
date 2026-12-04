@@ -90,7 +90,7 @@ class UpdateAttributesRequest(SQSRequest):
 class UpdateRedrivePolicyRequest(SQSRequest):
     """Set a redrive policy, or clear it by sending both fields as null.
 
-        Both fields are required: a body that leaves them out (``{}``) is a
+    Both fields are required: a body that leaves them out (``{}``) is a
     mistake, not a clear. SQS removes the policy when ``RedrivePolicy`` is
     set to an empty string, so both fields null means "clear" while either
     field on its own is a mistake, not a half-applied update.

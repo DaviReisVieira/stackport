@@ -110,7 +110,7 @@ function mockFetchByUrl() {
         receiveMessageWaitTime: 10,
         contentBasedDeduplication: true,
       }
-        } else if (url.includes('/api/sqs/queues') && method === 'POST') {
+    } else if (url.includes('/api/sqs/queues') && method === 'POST') {
       payload = { queueName: 'new-queue', queueUrl: 'http://x/new-queue', queueArn: 'arn:x' }
     } else if (url.includes('/api/sqs/queues')) {
       payload = queuesPayload
@@ -162,6 +162,7 @@ describe('CloudscapeSQSBrowser (via registry dispatch)', () => {
     const body = JSON.parse((createCall![1] as RequestInit).body as string)
     expect(body.queueName).toBe('payments')
     expect(body.queueType).toBe('Standard')
+    expect(body.maximumMessageSize).toBe(1048576)
   })
 
   it('gates queue actions on selection and purges with type-to-confirm', async () => {
@@ -222,9 +223,9 @@ describe('CloudscapeSQSBrowser (via registry dispatch)', () => {
     // orders never had a DLQ, so saving its settings must not touch the redrive route
     await waitFor(() => expect(screen.queryByText('Edit orders')).not.toBeInTheDocument())
     expect(fetchMock.mock.calls.find(([url]) => String(url).includes('/redrive-policy'))).toBeUndefined()
-})
+  })
 
-it('clears the DLQ from Edit settings by sending explicit nulls', async () => {
+  it('clears the DLQ from Edit settings by sending explicit nulls', async () => {
     renderSQS()
     fireEvent.click(await screen.findByRole('link', { name: 'events.fifo' }))
     expect(await screen.findByText('arn:aws:sqs:us-east-1:000000000000:events.fifo')).toBeInTheDocument()
@@ -242,9 +243,9 @@ it('clears the DLQ from Edit settings by sending explicit nulls', async () => {
     await waitFor(() => expect(findRedrive()).toBeTruthy())
     const body = JSON.parse((findRedrive()![1] as RequestInit).body as string)
     expect(body).toEqual({ deadLetterTargetArn: null, maxReceiveCount: null })
-   })
+  })
 
-it('polls messages and batch-deletes the selection in the detail view', async () => {
+  it('polls messages and batch-deletes the selection in the detail view', async () => {
     renderSQS()
     fireEvent.click(await screen.findByRole('link', { name: 'orders' }))
     fireEvent.click(await screen.findByText('Poll for messages'))
