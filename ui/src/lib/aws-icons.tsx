@@ -59,4 +59,23 @@ export const AWS_ICON_MAP: Record<string, React.FC<AwsIconProps>> = {
   cloudfront: createAwsIcon('cloudfront'),
   appsync: createAwsIcon('appsync'),
   sts: createAwsIcon('iam'),
+  // These come from a later release of the asset package, where the background is a flat
+  // category color instead of a gradient.
+  appconfig: createAwsIcon('appconfig'),
+  batch: createAwsIcon('batch'),
+  bedrock: createAwsIcon('bedrock'),
+  cloudtrail: createAwsIcon('cloudtrail'),
+  codebuild: createAwsIcon('codebuild'),
+  codecommit: createAwsIcon('codecommit'),
+  codedeploy: createAwsIcon('codedeploy'),
+  codepipeline: createAwsIcon('codepipeline'),
+  eks: createAwsIcon('eks'),
+  // Amazon OpenSearch Service, still signed as `es`.
+  es: createAwsIcon('es'),
+  // Amazon MSK.
+  kafka: createAwsIcon('kafka'),
+  // AWS Cloud Map.
+  servicediscovery: createAwsIcon('servicediscovery'),
+  verifiedpermissions: createAwsIcon('verifiedpermissions'),
+  xray: createAwsIcon('xray'),
 }
