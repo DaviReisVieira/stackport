@@ -11,7 +11,7 @@ from backend.aws_client import get_client
 from backend.aws_emulator import AwsEmulatorFilesError
 from backend.aws_errors import ClassifiedError, ErrorKind, classify
 from backend.cache import cache
-from backend.config import AWS_REGION, endpoint_store
+from backend.config import AWS_REGION, endpoint_store, is_local_endpoint
 from backend.connection import EndpointInfo, describe_connection, plan_connection
 from backend.emulator_profiles import ResetFailed, ResetRefused, reset_target, send_reset, with_profile
 from backend.emulators import detect_emulator
@@ -84,7 +84,7 @@ def list_endpoints():
             **_public_entry(entry),
             "health": check["health"],
             "active": name == default_name,
-            "connection_type": "aws" if url is None or ".amazonaws.com" in url else "local",
+            "connection_type": "local" if is_local_endpoint(url) else "aws",
         })
 
     return {"endpoints": results}
