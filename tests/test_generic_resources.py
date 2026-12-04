@@ -667,12 +667,6 @@ def _crawler():
     return "nightly"
 
 
-@creates("athena", "workgroups")
-def _workgroup():
-    aws("athena").create_work_group(Name="analysts")
-    return "analysts"
-
-
 @creates("apigateway", "rest_apis")
 def _rest_api():
     return aws("apigateway").create_rest_api(name="shop")["id"]
@@ -700,7 +694,8 @@ def _emr_cluster():
 # --- Detail lookups moto can't answer --------------------------------------
 #
 # moto has no ListApplications (AppConfig) nor ListRepositories (CodeCommit),
-# and no X-Ray groups or Verified Permissions at all. These go through botocore's
+# and no X-Ray groups or Verified Permissions at all. It also answers Athena only
+# in the JSON protocol, and botocore sends REST-JSON from 1.44.17 on. These go through botocore's
 # Stubber on the client the routes use: every request is held to the API's
 # model and to the parameters expected, and every answer to the model's shapes.
 
@@ -796,6 +791,31 @@ STUBBED: dict[tuple[str, str], Stubbed] = {
             "lastUpdatedDate": "2026-11-13T20:05:00+00:00",
             "description": "Orders",
             "deletionProtection": "DISABLED",
+        },
+    ),
+    ("athena", "workgroups"): Stubbed(
+        list_params={"MaxResults": 50},
+        listing={"WorkGroups": [{
+            "Name": "analysts",
+            "State": "ENABLED",
+            "Description": "Ad hoc queries",
+            "CreationTime": CREATED,
+        }]},
+        listed_id="analysts",
+        detail_params={"WorkGroup": "analysts"},
+        detail={"WorkGroup": {
+            "Name": "analysts",
+            "State": "ENABLED",
+            "Description": "Ad hoc queries",
+            "CreationTime": CREATED,
+            "Configuration": {"ResultConfiguration": {"OutputLocation": "s3://query-results/analysts/"}},
+        }},
+        shown={
+            "Name": "analysts",
+            "State": "ENABLED",
+            "Description": "Ad hoc queries",
+            "CreationTime": "2026-11-13T19:51:35+00:00",
+            "Configuration": {"ResultConfiguration": {"OutputLocation": "s3://query-results/analysts/"}},
         },
     ),
 }
