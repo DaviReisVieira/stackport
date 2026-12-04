@@ -114,7 +114,8 @@ class TestTrustPrecedence:
     def test_endpoint_ca_bundle_wins_and_is_expanded(self, emulator_dir):
         plan = plan_connection(EndpointInfo(url=EMULATOR_URL, region=None, ca_bundle="~/certs/ca.pem"))
         assert plan.trust_source == "endpoint"
-        assert plan.verify == str(Path.home() / "certs" / "ca.pem")
+        # On Windows the expanded path mixes separators (C:\Users\me/certs/ca.pem): still that file.
+        assert Path(plan.verify) == Path.home() / "certs" / "ca.pem"
 
     def test_verification_off(self, emulator_dir):
         plan = plan_connection(EndpointInfo(url=EMULATOR_URL, region=None, tls_verify=False))
