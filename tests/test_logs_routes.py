@@ -442,6 +442,8 @@ class TestDeleteLogStream:
 @pytest.fixture
 def local_time_not_utc():
     """A host whose local time isn't UTC: naive local timestamps would show up shifted."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is POSIX only: Windows can't change a running process's time zone")
     original = os.environ.get("TZ")
     os.environ["TZ"] = "America/Sao_Paulo"
     time.tzset()

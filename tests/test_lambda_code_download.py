@@ -506,7 +506,8 @@ class TestUpstreamFailures:
         assert error["kind"] == "unreachable"
         assert error["message"] == f"StackPort couldn't fetch the code package from http://127.0.0.1:{port}: the connection was refused."
         assert error["hint"].endswith(COMPOSE_HINT)
-        assert "Connection refused" in error["cause"]
+        # The operating system's own words: "Connection refused", or on Windows "...actively refused it".
+        assert "refused" in error["cause"].lower()
 
     def test_compose_host_name_that_does_not_resolve(self, get_function, monkeypatch):
         resolve = socket.getaddrinfo
