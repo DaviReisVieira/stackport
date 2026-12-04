@@ -17,6 +17,7 @@ entry, and the lesson shows nothing extra.
 
 from __future__ import annotations
 
+import os
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -47,8 +48,13 @@ def running_in_container() -> bool:
 
 
 def _shell_path(path: Path) -> str:
-    """Render a path for pasting into a shell, keeping ``~`` for the home folder."""
-    shown = aws_emulator.display_path(path)
+    """Render a path for pasting into a POSIX shell, keeping ``~`` for the home folder.
+
+    The separators are forward slashes on every platform. On Windows these
+    lines are for a POSIX shell such as Git Bash, which reads a backslash as an
+    escape, and Windows itself accepts either separator.
+    """
+    shown = aws_emulator.display_path(path).replace(os.sep, "/")
     if not shown.startswith("~/"):
         return shlex.quote(shown)
     rest = shown[2:]
