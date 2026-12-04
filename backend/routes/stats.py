@@ -4,7 +4,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
 import botocore.loaders
@@ -581,28 +581,28 @@ def collect_stats(ep: EndpointInfo) -> dict:
 
     services: dict[str, dict] = {}
     if enabled_services:
+        # An emulator serves every service from one host, so when it can't be
+        # connected to (stopped, wrong port, untrusted certificate) every
+        # probe would wait for the same failure: skip the ones not started.
+        # The probe that finds the failure records it before its worker takes
+        # the next service, so none starts in between. Not on AWS, where each
+        # service has its own host (and a region can lack a service), and not
+        # for credentials, which can be per service.
+        one_host = is_local_endpoint(ep.url)
+        unreachable: list[dict] = []
+
+        def probe(svc: str) -> tuple[str, dict]:
+            if unreachable:
+                return svc, {"status": "unavailable", "resources": {}, "error": unreachable[0]}
+            svc_name, result = _probe_service(svc, endpoint_url, region, count_scope=scope, **client_kwargs)
+            error = result.get("error")
+            if one_host and result["status"] == "unavailable" and error and error["kind"] in _CONNECTION_KIND_VALUES:
+                unreachable.append(error)
+            return svc_name, result
+
         workers = max(1, min(len(enabled_services), STACKPORT_PROBE_WORKERS))
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {
-                executor.submit(_probe_service, svc, endpoint_url, region, count_scope=scope, **client_kwargs): svc
-                for svc in enabled_services
-            }
-            # An emulator serves every service from one host, so when it can't be
-            # connected to (stopped, wrong port, untrusted certificate) every
-            # probe would wait for the same failure: skip the ones not started.
-            # Not on AWS, where each service has its own host (and a region can
-            # lack a service), and not for credentials, which can be per service.
-            one_host = is_local_endpoint(ep.url)
-            for future in as_completed(futures):
-                if future.cancelled():
-                    continue
-                svc_name, result = future.result()
-                services[svc_name] = result
-                error = result.get("error")
-                if one_host and result["status"] == "unavailable" and error and error["kind"] in _CONNECTION_KIND_VALUES:
-                    for pending, pending_svc in futures.items():
-                        if pending.cancel():
-                            services[pending_svc] = {"status": "unavailable", "resources": {}, "error": error}
+            services = dict(executor.map(probe, enabled_services))
 
     # Sort services alphabetically for stable dashboard ordering
     sorted_services = dict(sorted(services.items()))
