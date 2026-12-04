@@ -32,6 +32,9 @@ RESPONSE_BODY_LIMIT = 1024 * 1024
 # an emulator starting a function's container for the first time can take a
 # while longer.
 RESPONSE_TIMEOUT = 60.0
+# Seconds a wait's own timeout runs past the deadline (see _Deadline.limit), so
+# the deadline has always passed when that timeout ends a wait.
+_DEADLINE_GRACE = 0.25
 _READ_CHUNK = 64 * 1024
 
 # Headers that describe one connection rather than the request (RFC 9110,
@@ -135,9 +138,11 @@ def send(
     connected = False
     try:
         with deadline:
+            # Socket timeouts that end by the deadline, for Windows (see _Deadline).
+            connection.timeout = deadline.limit(connect_timeout)
             connection.connect()
             connected = True
-            connection.sock.settimeout(RESPONSE_TIMEOUT)
+            connection.sock.settimeout(deadline.limit(RESPONSE_TIMEOUT))
             # Accept-Encoding is only added when the request doesn't set one: two would contradict each other.
             connection.putrequest(
                 request.method,
@@ -153,7 +158,7 @@ def send(
     except (OSError, http.client.HTTPException) as exc:
         failure = (
             _timed_out(origin)
-            if deadline.expired.is_set()
+            if deadline.passed()
             else _failure(origin, exc, connecting=not connected, connect_timeout=connect_timeout)
         )
         raise SendFailed(failure) from exc
@@ -207,22 +212,37 @@ class _HTTPSConnection(http.client.HTTPConnection):
 class _Deadline:
     """Shuts the connection's socket when time runs out, wherever the exchange is waiting.
 
-    A shutdown wakes a blocked read, which a timeout set on the socket only does
-    when no byte at all arrives for that long.
+    On Linux and macOS a shutdown wakes a blocked read, which a timeout set on
+    the socket only does when no byte at all arrives for that long. On Windows
+    it doesn't wake a wait in progress, it only makes the next read fail, so
+    waits also get a timeout from ``limit``. There a server that sends nothing
+    is cut off just after the deadline too, and one that stops partway at most
+    RESPONSE_TIMEOUT after its last byte.
     """
 
     def __init__(self, connection: http.client.HTTPConnection, seconds: float):
         self.expired = threading.Event()
         self._connection = connection
+        self._seconds = seconds
+        self._ends = 0.0
         self._timer = threading.Timer(seconds, self._expire)
         self._timer.daemon = True
 
     def __enter__(self) -> _Deadline:
+        self._ends = time.monotonic() + self._seconds
         self._timer.start()
         return self
 
     def __exit__(self, *_exc: object) -> None:
         self._timer.cancel()
+
+    def limit(self, timeout: float) -> float:
+        """``timeout``, shortened so a wait starting now ends just after the deadline at the latest."""
+        return min(timeout, max(self._ends - time.monotonic(), 0.0) + _DEADLINE_GRACE)
+
+    def passed(self) -> bool:
+        """True from the deadline on, even before the timer has run."""
+        return self.expired.is_set() or time.monotonic() >= self._ends
 
     def _expire(self) -> None:
         self.expired.set()

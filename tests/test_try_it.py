@@ -543,8 +543,9 @@ class TestFailures:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
 
+        # Windows tries again for about two seconds before it reports a refused connection.
         with pytest.raises(try_it.SendFailed) as failure:
-            try_it.send(_target(port), TryItRequest(), context=None, connect_timeout=1)
+            try_it.send(_target(port), TryItRequest(), context=None, connect_timeout=5)
 
         assert failure.value.error.kind.value == "unreachable"
         assert failure.value.error.message == f"StackPort couldn't reach http://127.0.0.1:{port}: the connection was refused."
@@ -610,6 +611,21 @@ class TestFailures:
 
         # A socket timeout alone would wait for connect_timeout.
         assert time.monotonic() - started < 4
+        assert failure.value.error.message.endswith("didn't answer within 0.5 seconds.")
+
+    @pytest.mark.parametrize("scheme", ["https", "http"])
+    def test_a_silent_server_ends_on_time_where_a_shutdown_doesnt_wake_the_wait(self, monkeypatch, scheme):
+        # As on Windows: shutting the socket down doesn't end a wait already in progress.
+        monkeypatch.setattr(try_it._Deadline, "_expire", lambda deadline: deadline.expired.set())
+        monkeypatch.setattr(try_it, "RESPONSE_TIMEOUT", 0.5)
+        with _trickling_server([], every=0.1) as port:
+            target = InvokeTarget(scheme=scheme, connect_host="127.0.0.1", connect_port=port, host=f"127.0.0.1:{port}", base_path="")
+            started = time.monotonic()
+            with pytest.raises(try_it.SendFailed) as failure:
+                try_it.send(target, TryItRequest(), context=ssl.create_default_context(), connect_timeout=10)
+
+        # The server holds the connection, silent, for 5 seconds.
+        assert time.monotonic() - started < 2
         assert failure.value.error.message.endswith("didn't answer within 0.5 seconds.")
 
     def test_the_route_answers_502_with_the_reason(self, monkeypatch):
