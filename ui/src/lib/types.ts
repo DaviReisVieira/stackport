@@ -1566,7 +1566,8 @@ export interface ExplorerOperation {
   access: ExplorerAccess
   deprecated: boolean
   methodName: string
-  cliCommand: string
+  /** The AWS CLI command, such as `s3api list-objects-v2`, or null when the AWS CLI has none */
+  cliCommand: string | null
   /** The AWS CLI option for each top-level input member, such as `--queue-name` */
   cliOptions: Record<string, string>
   pagination: { inputTokens: string[]; limitKey: string | null; resultKeys: string[] } | null

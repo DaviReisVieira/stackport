@@ -72,6 +72,7 @@ export function RequestEditor({
   const graph = operation.input
   const root = rootStructure(graph)
   const snippet = { operation, params, paginate: pages.paginate }
+  const cliCommand = awsCliCommand(snippet, target)
   const streamsEvents = operation.eventStreamInput || operation.eventStreamOutput
 
   const fromForm = (next: JsonObject) => {
@@ -145,8 +146,12 @@ export function RequestEditor({
             label: 'AWS CLI',
             content: streamsEvents ? (
               <Box color="text-body-secondary">The AWS CLI doesn't run operations that stream events.</Box>
+            ) : cliCommand === null ? (
+              <Box color="text-body-secondary">
+                The AWS CLI has no command for this operation. The boto3 code makes the same call.
+              </Box>
             ) : (
-              <Snippet text={awsCliCommand(snippet, target)} copyLabel="AWS CLI command" setup={cliSetup} />
+              <Snippet text={cliCommand} copyLabel="AWS CLI command" setup={cliSetup} />
             ),
           },
           {

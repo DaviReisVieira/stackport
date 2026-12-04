@@ -193,6 +193,19 @@ const selectObjectContent: ExplorerOperation = {
   input: null,
 }
 
+// The AWS CLI has EMR commands of its own (create-cluster), so it has no run-job-flow
+const runJobFlow: ExplorerOperation = {
+  ...listQueues,
+  service: 'emr',
+  name: 'RunJobFlow',
+  documentation: 'RunJobFlow creates and starts running a new cluster (job flow).',
+  methodName: 'run_job_flow',
+  cliCommand: null,
+  cliOptions: {},
+  pagination: null,
+  input: null,
+}
+
 const QUEUE_URL = 'http://localhost:4566/000000000000/orders'
 
 function runResponse(bodies: Record<string, unknown>[], nextToken: Record<string, string> | null = null): ExplorerRunResponse {
@@ -245,6 +258,7 @@ beforeEach(() => {
     '/api/explorer/services/sqs/operations/ListQueues': listQueues,
     '/api/explorer/services/scheduler/operations/CreateSchedule': createSchedule,
     '/api/explorer/services/s3/operations/SelectObjectContent': selectObjectContent,
+    '/api/explorer/services/emr/operations/RunJobFlow': runJobFlow,
   }
   fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), 'http://stackport.test')
@@ -661,6 +675,16 @@ describe('API Explorer', () => {
     expect(await screen.findByText("The AWS CLI doesn't run operations that stream events.")).toBeInTheDocument()
     createWrapper().findTabs()!.findTabLinkById('boto3')!.click()
     expect(await screen.findByText(/client\.select_object_content/)).toBeInTheDocument()
+  })
+
+  it('says when the AWS CLI has no command for an operation, and still offers boto3', async () => {
+    await openOperation('/explorer?service=emr&operation=RunJobFlow', 'RunJobFlow')
+
+    createWrapper().findTabs()!.findTabLinkById('cli')!.click()
+    expect(await screen.findByText('The AWS CLI has no command for this operation. The boto3 code makes the same call.')).toBeInTheDocument()
+    expect(screen.queryByText(/aws emr/)).not.toBeInTheDocument()
+    createWrapper().findTabs()!.findTabLinkById('boto3')!.click()
+    expect(await screen.findByText(/client\.run_job_flow/)).toBeInTheDocument()
   })
 
   it('shows the page count the request will use after a request comes back from history', async () => {
