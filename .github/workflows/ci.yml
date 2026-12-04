@@ -45,3 +45,18 @@ jobs:
 
       - name: Backend tests
         run: python -m pytest -x --tb=short
+
+  backend-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python package
+        run: pip install ".[dev]"
+
+      - name: Backend tests
+        run: python -m pytest -q -rs --tb=short
