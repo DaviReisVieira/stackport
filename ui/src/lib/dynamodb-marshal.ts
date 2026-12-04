@@ -103,9 +103,10 @@ export function countUnprocessed(resp: DynamoDBWriteResponse, table: string): nu
  * a round-trip through Plain JSON without silent data loss.
  *
  * Plain JSON has no representation for DynamoDB sets (`SS`, `NS`, `BS`) or binary
- * (`B`) — they get flattened to plain arrays/strings and lose their type on save.
- * Numbers (`N`) that aren't safe integers (decimals, or integers past 2^53) can also
- * lose precision the moment they're parsed into a JS `number`.
+ * (`B`): they get flattened to plain arrays and strings and lose their type on save.
+ * Numbers (`N`) a JS `number` can't hold exactly, such as long decimals or most
+ * integers past 2^53, change the moment they're parsed into one. A number like
+ * `9.99` reads back the same, so it's safe.
  *
  * @param item - The DynamoDB-typed item to check (as returned by the API).
  * @returns `true` if the item has at least one unsafe attribute, anywhere in its
@@ -128,10 +129,7 @@ function attrHasUnsafeType(v: unknown): boolean {
   if (v === null || typeof v !== 'object') return false
   const o = v as Record<string, unknown>
   if ('SS' in o || 'NS' in o || 'BS' in o || 'B' in o) return true
-  if ('N' in o) {
-    const n = String(o.N)
-    return !/^[+-]?\d+$/.test(n) || !Number.isSafeInteger(Number(n))
-  }
+  if ('N' in o) return !survivesJsNumber(String(o.N))
   if ('L' in o && Array.isArray((o as { L: unknown[] }).L)) {
     return (o as { L: unknown[] }).L.some(attrHasUnsafeType)
   }
@@ -139,4 +137,28 @@ function attrHasUnsafeType(v: unknown): boolean {
     return Object.values(o.M as Record<string, unknown>).some(attrHasUnsafeType)
   }
   return false
+}
+
+/** A decimal number written as sign, significant digits and exponent, so two spellings of it compare equal. */
+function canonicalDecimal(text: string): string | null {
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text.trim())
+  if (!match) return null
+  const [, sign, whole, fraction = '', exponent = '0'] = match
+  if (whole === '' && fraction === '') return null
+  const digits = (whole + fraction).replace(/^0+/, '')
+  if (digits === '') return '0'
+  const significant = digits.replace(/0+$/, '')
+  const power = Number(exponent) - fraction.length + (digits.length - significant.length)
+  return `${sign === '-' ? '-' : ''}${significant}e${power}`
+}
+
+/**
+ * True when a DynamoDB number reads back the same after going through a JS `number`,
+ * which is what Plain JSON does to it: parsed to show it, written back on save.
+ */
+function survivesJsNumber(n: string): boolean {
+  const value = Number(n)
+  if (!Number.isFinite(value)) return false
+  const original = canonicalDecimal(n)
+  return original !== null && original === canonicalDecimal(String(value))
 }

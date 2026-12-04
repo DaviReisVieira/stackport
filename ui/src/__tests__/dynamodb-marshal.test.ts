@@ -98,9 +98,16 @@ describe('dynamodb-marshal', () => {
       expect(hasUnsafePlainTypes(item)).toBe(false)
     })
 
-    it('flags a decimal N', () => {
+    it('flags a decimal a JS number would round', () => {
       expect(hasUnsafePlainTypes({ pi: { N: '3.14159265358979323846' } })).toBe(true)
-      expect(hasUnsafePlainTypes({ price: { N: '9.99' } })).toBe(true)
+      expect(hasUnsafePlainTypes({ tiny: { N: '0.10000000000000000001' } })).toBe(true)
+      expect(hasUnsafePlainTypes({ huge: { N: '1E+400' } })).toBe(true)
+    })
+
+    it('keeps numbers a JS number holds exactly in Plain JSON', () => {
+      for (const N of ['9.99', '1.10', '-0.5', '0', '-0', '1E+2', '0.000001', '18014398509481984']) {
+        expect(hasUnsafePlainTypes({ value: { N } })).toBe(false)
+      }
     })
   })
 })
