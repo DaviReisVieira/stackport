@@ -1,6 +1,7 @@
 /**
  * AWS service icon mapping.
- * Uses official AWS Architecture Icons stored in /public/aws-icons/.
+ * Uses official AWS Architecture Icons stored in /public/aws-icons/: the 48 px service icons
+ * from the asset package released 2026-07-31, copied unchanged.
  * Falls back to null for unknown services (handled by service-icons.ts).
  */
 
@@ -59,8 +60,6 @@ export const AWS_ICON_MAP: Record<string, React.FC<AwsIconProps>> = {
   cloudfront: createAwsIcon('cloudfront'),
   appsync: createAwsIcon('appsync'),
   sts: createAwsIcon('iam'),
-  // These come from a later release of the asset package, where the background is a flat
-  // category color instead of a gradient.
   appconfig: createAwsIcon('appconfig'),
   batch: createAwsIcon('batch'),
   bedrock: createAwsIcon('bedrock'),
