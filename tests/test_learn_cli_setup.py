@@ -58,7 +58,8 @@ def test_emulators_that_need_nothing_get_no_setup(emulator, emulator_dir):
 
 def test_aws_emulator_gets_credentials_certificate_and_prefix_setting(emulator_dir):
     shown = _get(AWS_EMULATOR)
-    base = aws_emulator.display_path(emulator_dir / "4566")
+    # Forward slashes on every platform: the lines are for a POSIX shell, Git Bash on Windows.
+    base = Path(aws_emulator.display_path(emulator_dir / "4566")).as_posix()
 
     assert shown["emulator"] == "AWS Emulator"
     assert shown["note"] is None
@@ -116,6 +117,8 @@ def test_in_a_container_the_paths_are_the_learners_home_folder(emulator_dir, mon
 
 
 def test_paths_with_spaces_stay_one_shell_word(tmp_path, monkeypatch):
+    # A folder outside the home folder, which the temporary folder is inside of on Windows.
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path / "home"))
     base = tmp_path / "my certs"
     (base / "4566").mkdir(parents=True)
     (base / "4566" / aws_emulator.CA_FILE).write_text("ca")
@@ -124,7 +127,7 @@ def test_paths_with_spaces_stay_one_shell_word(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(config, "STACKPORT_AWS_EMULATOR_DIR", base)
     monkeypatch.setattr(cli_setup, "running_in_container", lambda: False)
-    assert f"export AWS_CA_BUNDLE='{base}/4566/ca.pem'" in _get(AWS_EMULATOR)["script"]
+    assert f"export AWS_CA_BUNDLE='{base.as_posix()}/4566/ca.pem'" in _get(AWS_EMULATOR)["script"]
 
 
 def test_home_folder_stays_a_tilde_when_the_path_is_plain():
@@ -138,9 +141,9 @@ def test_home_folder_with_spaces_uses_home_variable():
 
 
 def test_container_detection_reads_the_marker_files():
-    with patch.object(Path, "exists", lambda self: str(self) == "/.dockerenv"):
+    with patch.object(Path, "exists", lambda self: self == Path("/.dockerenv")):
         assert cli_setup.running_in_container() is True
-    with patch.object(Path, "exists", lambda self: str(self) == "/run/.containerenv"):
+    with patch.object(Path, "exists", lambda self: self == Path("/run/.containerenv")):
         assert cli_setup.running_in_container() is True
     with patch.object(Path, "exists", lambda self: False):
         assert cli_setup.running_in_container() is False

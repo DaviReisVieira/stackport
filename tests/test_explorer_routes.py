@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import boto3
@@ -552,7 +553,7 @@ class TestCliSetup:
         emulator = {"id": "aws-emulator", "name": "AWS Emulator", "version": "1"}
         shown = self._get("/api/explorer/cli-setup", emulator)
         assert shown == self._get("/api/learn/cli-setup", emulator)
-        assert f"export AWS_CA_BUNDLE={aws_emulator.display_path(emulator_dir)}/ca.pem" in shown["script"]
+        assert f"export AWS_CA_BUNDLE={Path(aws_emulator.display_path(emulator_dir)).as_posix()}/ca.pem" in shown["script"]
         assert "export AWS_DISABLE_HOST_PREFIX_INJECTION=true" in shown["script"]
         assert any(route.path == "/cli-setup" for route in explorer.router.routes)
 
