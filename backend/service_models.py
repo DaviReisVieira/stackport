@@ -257,9 +257,53 @@ def is_read_operation(service: str, operation: str) -> bool:
 _CLI_SERVICE_NAMES = {"codedeploy": "deploy", "config": "configservice", "s3": "s3api"}
 
 
-def cli_command(service: str, operation: str) -> str:
-    """The AWS CLI command for an operation, such as ``s3api list-objects-v2``."""
-    return f"{_CLI_SERVICE_NAMES.get(service, service)} {xform_name(operation, '-')}"
+# Commands the AWS CLI v2 takes out of its command table although botocore has the
+# operation, by CLI service name. Copied from awscli/customizations/removals.py on
+# aws-cli's v2 branch (as of 48302bb, 2026-12-01); a test checks each one is still an
+# operation of its service. Most stream events, which the explorer can't run anyway.
+_CLI_REMOVED: dict[str, frozenset[str]] = {
+    "assurance": frozenset({"chat"}),
+    "bedrock-agent-runtime": frozenset({
+        "agentic-retrieve-stream", "invoke-agent", "invoke-flow", "invoke-inline-agent", "optimize-prompt",
+        "retrieve-and-generate-stream",
+    }),
+    "bedrock-agentcore": frozenset({"invoke-code-interpreter", "invoke-agent-runtime-command", "invoke-harness"}),
+    "bedrock-runtime": frozenset({
+        "invoke-model-with-bidirectional-stream", "invoke-model-with-response-stream", "converse-stream",
+    }),
+    "connecthealth": frozenset({"start-medical-scribe-listening-session"}),
+    "context": frozenset({"agentic-retrieve-stream"}),
+    "devops-agent": frozenset({"send-message"}),
+    "ec2": frozenset({"import-instance", "import-volume"}),
+    # The CLI has its own EMR commands instead, such as create-cluster for RunJobFlow.
+    "emr": frozenset({
+        "run-job-flow", "describe-job-flows", "add-job-flow-steps", "terminate-job-flows", "list-bootstrap-actions",
+        "list-instance-groups", "set-termination-protection", "set-keep-job-flow-alive-when-no-steps",
+        "set-visible-to-all-users", "set-unhealthy-node-replacement",
+    }),
+    "healthlake": frozenset({"update-profile-with-agent"}),
+    "iotsitewise": frozenset({"invoke-assistant"}),
+    "kinesis": frozenset({"subscribe-to-shard"}),
+    "lambda": frozenset({"invoke-with-response-stream"}),
+    "lexv2-runtime": frozenset({"start-conversation"}),
+    "logs": frozenset({"get-log-object"}),
+    "polly": frozenset({"start-speech-synthesis-stream"}),
+    "qbusiness": frozenset({"chat"}),
+    "sagemaker-gateway-runtime": frozenset({"invoke-global-inference-gateway-with-response-stream"}),
+    "sagemaker-runtime": frozenset({"invoke-endpoint-with-response-stream"}),
+    "sagemakertrainingsessionruntime": frozenset({"sample-training-session-with-response-stream"}),
+    "ses": frozenset({"delete-verified-email-address", "list-verified-email-addresses", "verify-email-address"}),
+}
+
+
+def cli_command(service: str, operation: str) -> str | None:
+    """The AWS CLI command for an operation, such as ``s3api list-objects-v2``, or None
+    when the AWS CLI has no command for it."""
+    cli_service = _CLI_SERVICE_NAMES.get(service, service)
+    command = xform_name(operation, "-")
+    if command in _CLI_REMOVED.get(cli_service, ()):
+        return None
+    return f"{cli_service} {command}"
 
 
 # --- Documentation ------------------------------------------------------------------

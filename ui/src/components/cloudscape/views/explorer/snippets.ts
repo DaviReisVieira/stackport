@@ -68,9 +68,11 @@ function shellWord(text: string): string {
 /**
  * The AWS CLI (v2) command for the request. Parameters go in --cli-input-json,
  * except for operations that save their response to a file, which only take
- * options. Blobs are base64, as CLI v2 expects them.
+ * options. Blobs are base64, as CLI v2 expects them. Null when the AWS CLI has no
+ * command for the operation.
  */
-export function awsCliCommand({ operation, params, paginate }: SnippetRequest, target: SnippetTarget): string {
+export function awsCliCommand({ operation, params, paginate }: SnippetRequest, target: SnippetTarget): string | null {
+  if (operation.cliCommand === null) return null
   const words = ['aws', ...operation.cliCommand.split(' ')]
   const values = inputWith<never>(operation, params, blobBase64) as JsonObject
   if (operation.streamingOutput) {

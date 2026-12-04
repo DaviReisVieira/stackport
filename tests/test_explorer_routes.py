@@ -140,6 +140,28 @@ class TestCatalog:
             referenced.update(shape[key] for key in ("member", "key", "value") if key in shape)
         assert referenced == set(shapes)
 
+    def test_no_cli_command_where_the_aws_cli_removed_it(self):
+        assert client.get("/api/explorer/services/emr/operations/RunJobFlow").json()["cliCommand"] is None
+        assert client.get("/api/explorer/services/ses/operations/VerifyEmailAddress").json()["cliCommand"] is None
+        # Other operations of the same services keep theirs
+        assert client.get("/api/explorer/services/emr/operations/ListClusters").json()["cliCommand"] == "emr list-clusters"
+        assert client.get("/api/explorer/services/ses/operations/VerifyEmailIdentity").json()["cliCommand"] == "ses verify-email-identity"
+
+    def test_removed_cli_commands_are_operations_botocore_has(self):
+        from botocore import xform_name
+
+        from backend.service_models import _CLI_REMOVED, _CLI_SERVICE_NAMES
+
+        session = botocore.session.get_session()
+        available = set(session.get_available_services())
+        by_cli_name = {_CLI_SERVICE_NAMES.get(name, name): name for name in available}
+        for cli_service, commands in _CLI_REMOVED.items():
+            service = by_cli_name.get(cli_service)
+            if service is None:
+                continue  # a service newer than the installed botocore
+            operations = {xform_name(name, "-") for name in session.get_service_model(service).operation_names}
+            assert commands <= operations, (cli_service, commands - operations)
+
     def test_paging_and_cli_names(self):
         body = client.get("/api/explorer/services/s3/operations/ListObjectsV2").json()
         assert body["cliCommand"] == "s3api list-objects-v2"
