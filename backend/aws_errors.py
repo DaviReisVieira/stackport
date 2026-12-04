@@ -11,6 +11,7 @@ a message that says what to do.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
@@ -102,7 +103,7 @@ def _emulator_folder() -> str:
     base = config.STACKPORT_AWS_EMULATOR_DIR
     if base is None:
         return "the folder named by STACKPORT_AWS_EMULATOR_DIR (currently empty, so StackPort doesn't look) "
-    return f"{display_path(base)}/<port>/"
+    return display_path(base / "<port>") + os.sep
 
 
 @dataclass(frozen=True)
