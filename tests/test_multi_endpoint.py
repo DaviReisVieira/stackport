@@ -269,6 +269,30 @@ class TestEndpointsRoute:
             assert ep["connection_type"] in ("local", "aws")
             assert isinstance(ep["active"], bool)
 
+    def test_connection_type_goes_by_the_host_alone(self, client):
+        # A path, query or user name that mentions amazonaws.com doesn't make an
+        # endpoint AWS, and the China Regions' domain does.
+        urls = {
+            "aws": None,
+            "china": "https://sqs.cn-north-1.amazonaws.com.cn",
+            "regional": "https://sqs.eu-west-1.amazonaws.com",
+            "path": "http://localhost:4566/s3.amazonaws.com",
+            "query": "http://emulator.internal:4566/?next=.amazonaws.com",
+            "lookalike": "http://amazonaws.com.example.test:4566",
+        }
+        entries = {name: {"url": url, "source": "user"} for name, url in urls.items()}
+        with patch("backend.routes.endpoints.endpoint_store") as store, \
+                patch("backend.routes.endpoints.check_connection", return_value={"health": "ok"}):
+            store.get_default_name.return_value = "aws"
+            store.list_all.return_value = entries
+            resp = client.get("/api/endpoints")
+        assert resp.status_code == 200
+        types = {ep["name"]: ep["connection_type"] for ep in resp.json()["endpoints"]}
+        assert types == {
+            "aws": "aws", "china": "aws", "regional": "aws",
+            "path": "local", "query": "local", "lookalike": "local",
+        }
+
 
 class TestWebSocketEndpointSubscription:
     """Test WebSocket per-endpoint subscription."""
