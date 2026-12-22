@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useCollection } from '@cloudscape-design/collection-hooks'
 import Alert from '@cloudscape-design/components/alert'
 import Box from '@cloudscape-design/components/box'
@@ -115,8 +115,12 @@ function PlaygroundTab({ models }: { models: BedrockModel[] }) {
   const [error, setError] = useState<string | null>(null)
   const [errorDetail, setErrorDetail] = useState<ClassifiedError | null>(null)
 
+  const latestRequest = useRef(0)
+
   // Another endpoint has other models, and its answer is not the previous one's
   useEffect(() => {
+    latestRequest.current += 1
+    setInvoking(false)
     setSelectedModelId(null)
     setResult(null)
     setError(null)
@@ -135,29 +139,31 @@ function PlaygroundTab({ models }: { models: BedrockModel[] }) {
 
   const invoke = async () => {
     if (!modelId) return
+    const requestId = ++latestRequest.current
     setInvoking(true)
     setError(null)
     setErrorDetail(null)
     try {
-      setResult(
-        await converseBedrock(
-          {
-            modelId,
-            prompt,
-            system: system.trim() || undefined,
-            maxTokens: parseOptionalNumber(maxTokens) ?? undefined,
-            temperature: parseOptionalNumber(temperature) ?? undefined,
-            topP: parseOptionalNumber(topP) ?? undefined,
-          },
-          activeEndpoint,
-        ),
+      const response = await converseBedrock(
+        {
+          modelId,
+          prompt,
+          system: system.trim() || undefined,
+          maxTokens: parseOptionalNumber(maxTokens) ?? undefined,
+          temperature: parseOptionalNumber(temperature) ?? undefined,
+          topP: parseOptionalNumber(topP) ?? undefined,
+        },
+        activeEndpoint,
       )
+      if (requestId !== latestRequest.current) return
+      setResult(response)
     } catch (e) {
+      if (requestId !== latestRequest.current) return
       setResult(null)
       setError(e instanceof Error ? e.message : String(e))
       setErrorDetail(e instanceof ApiError ? e.classified : null)
     } finally {
-      setInvoking(false)
+      if (requestId === latestRequest.current) setInvoking(false)
     }
   }
 
