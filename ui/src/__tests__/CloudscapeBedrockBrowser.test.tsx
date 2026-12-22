@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import createWrapper from '@cloudscape-design/components/test-utils/dom'
 
@@ -368,6 +368,29 @@ describe('CloudscapeBedrockBrowser (via registry dispatch)', () => {
 
       await waitFor(() => expect(converseCalls()).toHaveLength(2))
       expect(JSON.parse((converseCalls()[1][1] as RequestInit).body as string).modelId).toBe(OTHER)
+    })
+
+    it('ignores a reply that arrives after the switch', async () => {
+      let reply!: () => void
+      const normalFetch = globalThis.fetch
+      fetchMock = vi.fn((input: RequestInfo | URL) => {
+        if (!String(input).includes('/api/bedrock/converse')) return normalFetch(input)
+        return new Promise<Response>((resolve) => {
+          reply = () => resolve({ ok: true, status: 200, json: () => Promise.resolve(converseReply) } as Response)
+        })
+      })
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+
+      const view = renderBedrock()
+      await screen.findByRole('tab', { name: 'Playground' })
+      typeInto('Prompt', 'Say hi')
+      fireEvent.click(await screen.findByTestId('bedrock-invoke'))
+      await waitFor(() => expect(converseCalls()).toHaveLength(1))
+
+      switchTo(view, 'other')
+      await act(async () => reply())
+
+      expect(screen.queryByTestId('bedrock-response-text')).not.toBeInTheDocument()
     })
 
     it('clears the previous reply', async () => {

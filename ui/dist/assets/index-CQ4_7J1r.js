@@ -1,0 +1,1 @@
+import{R as a,D as n,E as r}from"./index-CZzgmlLq.js";import{I as s}from"./index-ROckU8SN.js";const c=a.forwardRef(({...e},o)=>{const t=n("Checkbox",{props:{readOnly:e.readOnly}});return a.createElement(s,{...e,...t,ref:o,__injectAnalyticsComponentMetadata:!0})});r(c,"Checkbox");export{c as C};
