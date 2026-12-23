@@ -78,6 +78,232 @@ class TestListKeys:
         )
 
 
+def _key_metadata(key_id: str, **overrides) -> dict:
+    metadata = {
+        "AWSAccountId": "000000000000",
+        "KeyId": key_id,
+        "Arn": f"arn:aws:kms:us-east-1:000000000000:key/{key_id}",
+        "CreationDate": NOW,
+        "Enabled": True,
+        "KeyUsage": "ENCRYPT_DECRYPT",
+        "KeyState": "Enabled",
+        "Origin": "AWS_KMS",
+        "KeyManager": "CUSTOMER",
+        "KeySpec": "SYMMETRIC_DEFAULT",
+    }
+    metadata.update(overrides)
+    return {"KeyMetadata": metadata}
+
+
+ALIAS_PAGES = [
+    {
+        "Aliases": [
+            {
+                "AliasName": "alias/first",
+                "AliasArn": "arn:aws:kms:us-east-1:000000000000:alias/first",
+                "TargetKeyId": "key-1",
+                "CreationDate": NOW,
+            },
+            {
+                "AliasName": "alias/aws/s3",
+                "AliasArn": "arn:aws:kms:us-east-1:000000000000:alias/aws/s3",
+            },
+        ]
+    },
+    {
+        "Aliases": [
+            {
+                "AliasName": "alias/second",
+                "AliasArn": "arn:aws:kms:us-east-1:000000000000:alias/second",
+                "TargetKeyId": "key-1",
+            },
+        ]
+    },
+]
+
+
+def _kms_with_paginators(keys_pages, aliases_pages=None, aliases_error=None):
+    mock_kms = MagicMock()
+    keys_paginator = MagicMock()
+    keys_paginator.paginate.return_value = keys_pages
+    aliases_paginator = MagicMock()
+    if aliases_error is not None:
+        aliases_paginator.paginate.side_effect = aliases_error
+    else:
+        aliases_paginator.paginate.return_value = aliases_pages or []
+
+    def get_paginator(name):
+        return {"list_keys": keys_paginator, "list_aliases": aliases_paginator}[name]
+
+    mock_kms.get_paginator.side_effect = get_paginator
+    mock_kms.describe_key.side_effect = lambda KeyId: _key_metadata(KeyId)
+    return mock_kms
+
+
+class TestListKeysAliases:
+    @patch("backend.routes.kms.get_client")
+    def test_list_keys_includes_aliases_by_target_key(self, mock_get_client):
+        mock_get_client.return_value = _kms_with_paginators(
+            [{"Keys": [{"KeyId": "key-1"}, {"KeyId": "key-2"}]}], ALIAS_PAGES
+        )
+
+        response = client.get("/api/kms/keys")
+
+        assert response.status_code == 200
+        keys = {k["keyID"]: k for k in response.json()["keys"]}
+        assert keys["key-1"]["aliases"] == ["alias/first", "alias/second"]
+        assert keys["key-2"]["aliases"] == []
+
+    @patch("backend.routes.kms.get_client")
+    def test_list_keys_still_works_when_list_aliases_fails(self, mock_get_client):
+        mock_get_client.return_value = _kms_with_paginators(
+            [{"Keys": [{"KeyId": "key-1"}]}],
+            aliases_error=ClientError(
+                {"Error": {"Code": "InvalidAction", "Message": "not implemented"}},
+                "ListAliases",
+            ),
+        )
+
+        response = client.get("/api/kms/keys")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["keys"][0]["keyID"] == "key-1"
+        assert data["keys"][0]["aliases"] == []
+
+
+class TestListAliases:
+    @patch("backend.routes.kms.get_client")
+    def test_list_aliases_returns_every_alias_with_its_key(self, mock_get_client):
+        mock_get_client.return_value = _kms_with_paginators([], ALIAS_PAGES)
+
+        response = client.get("/api/kms/aliases")
+
+        assert response.status_code == 200
+        aliases = response.json()["aliases"]
+        assert [a["aliasName"] for a in aliases] == [
+            "alias/first",
+            "alias/aws/s3",
+            "alias/second",
+        ]
+        assert aliases[0]["targetKeyId"] == "key-1"
+        assert (
+            aliases[0]["aliasArn"]
+            == "arn:aws:kms:us-east-1:000000000000:alias/first"
+        )
+        assert aliases[0]["creationDate"] is not None
+        assert aliases[1]["targetKeyId"] is None
+        assert aliases[2]["targetKeyId"] == "key-1"
+
+    @patch("backend.routes.kms.get_client")
+    def test_list_aliases_empty(self, mock_get_client):
+        mock_get_client.return_value = _kms_with_paginators([], [{"Aliases": []}])
+
+        response = client.get("/api/kms/aliases")
+
+        assert response.status_code == 200
+        assert response.json() == {"aliases": []}
+
+    @patch("backend.routes.kms.get_client")
+    def test_list_aliases_unsupported_returns_empty(self, mock_get_client):
+        mock_get_client.return_value = _kms_with_paginators(
+            [],
+            aliases_error=ClientError(
+                {"Error": {"Code": "InvalidAction", "Message": "not implemented"}},
+                "ListAliases",
+            ),
+        )
+
+        response = client.get("/api/kms/aliases")
+
+        assert response.status_code == 200
+        assert response.json() == {"aliases": []}
+
+    @patch("backend.routes.kms.get_client")
+    def test_list_aliases_other_error_is_reported(self, mock_get_client):
+        mock_get_client.return_value = _kms_with_paginators(
+            [],
+            aliases_error=ClientError(
+                {"Error": {"Code": "KMSInternalException", "Message": "boom"}},
+                "ListAliases",
+            ),
+        )
+
+        response = client.get("/api/kms/aliases")
+
+        assert response.status_code >= 500
+
+
+class TestGetKeyDetailMetadata:
+    @patch("backend.routes.kms.get_client")
+    def test_returns_full_metadata(self, mock_get_client):
+        mock_kms = MagicMock()
+        mock_get_client.return_value = mock_kms
+        mock_kms.describe_key.return_value = _key_metadata("test-id")
+        mock_kms.list_resource_tags.return_value = {"Tags": []}
+        mock_kms.get_key_rotation_status.return_value = {"KeyRotationEnabled": True}
+
+        response = client.get("/api/kms/keys/test-id")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["keyId"] == "test-id"
+        assert data["arn"] == "arn:aws:kms:us-east-1:000000000000:key/test-id"
+        assert data["keySpec"] == "SYMMETRIC_DEFAULT"
+        assert data["keyUsage"] == "ENCRYPT_DECRYPT"
+        assert data["creationDate"].startswith("2024-06-01")
+        assert data["keyManager"] == "CUSTOMER"
+        assert data["rotationStatus"]["keyRotationEnabled"] is True
+
+    @patch("backend.routes.kms.get_client")
+    def test_rotation_status_failure_still_returns_metadata(self, mock_get_client):
+        mock_kms = MagicMock()
+        mock_get_client.return_value = mock_kms
+        mock_kms.describe_key.return_value = _key_metadata(
+            "imported", Origin="EXTERNAL"
+        )
+        mock_kms.list_resource_tags.return_value = {
+            "Tags": [{"TagKey": "env", "TagValue": "prod"}]
+        }
+        mock_kms.get_key_rotation_status.side_effect = ClientError(
+            {
+                "Error": {
+                    "Code": "UnsupportedOperationException",
+                    "Message": "imported key material",
+                }
+            },
+            "GetKeyRotationStatus",
+        )
+
+        response = client.get("/api/kms/keys/imported")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["keyId"] == "imported"
+        assert data["origin"] == "EXTERNAL"
+        assert data["rotationStatus"] == {}
+        assert data["tags"] == [{"TagKey": "env", "TagValue": "prod"}]
+
+    @patch("backend.routes.kms.get_client")
+    def test_tags_failure_still_returns_metadata(self, mock_get_client):
+        mock_kms = MagicMock()
+        mock_get_client.return_value = mock_kms
+        mock_kms.describe_key.return_value = _key_metadata("test-id")
+        mock_kms.list_resource_tags.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "denied"}},
+            "ListResourceTags",
+        )
+        mock_kms.get_key_rotation_status.return_value = {"KeyRotationEnabled": False}
+
+        response = client.get("/api/kms/keys/test-id")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["keyId"] == "test-id"
+        assert data["tags"] == []
+        assert data["rotationStatus"]["keyRotationEnabled"] is False
+
+
 class TestGetKeyDetail:
     @patch("backend.routes.kms.get_client")
     def test_get_key_detail(self, mock_get_client):

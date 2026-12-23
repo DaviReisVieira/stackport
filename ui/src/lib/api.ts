@@ -116,6 +116,7 @@ import type {
   KMSKeyDetail,
   KMSKeyGrant,
   KMSKeyAlias,
+  KMSAlias,
   TryItFunctionUrlTarget,
   TryItRequest,
   TryItResponse,
@@ -1527,6 +1528,10 @@ export async function fetchKMSKeyGrants(id: string, endpoint?: string | null): P
 
 export async function fetchKMSKeyAliases(id: string, endpoint?: string | null): Promise<KMSKeyAlias[]> {
   return fetchJSON<KMSKeyAlias[]>(buildUrl(`/kms/keys/${encodeURIComponent(id)}/aliases`, endpoint))
+}
+
+export async function fetchKMSAliases(endpoint?: string | null): Promise<{ aliases: KMSAlias[] }> {
+  return fetchJSON<{ aliases: KMSAlias[] }>(buildUrl('/kms/aliases', endpoint))
 }
 
 // --- API Explorer ---

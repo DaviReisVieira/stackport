@@ -1459,6 +1459,7 @@ export interface KMSKey {
   keyUsage: string
   keyID: string
   keyArn: string
+  aliases?: string[]
 }
 
 export type Tag = {
@@ -1467,13 +1468,19 @@ export type Tag = {
 };
 
 export interface KMSKeyDetail {
+  keyId?: string
+  arn?: string
+  keySpec?: string
+  keyUsage?: string
+  creationDate?: string
+  keyManager?: string
   status: string
   expiresAt?: string
   origin: string
   description?: string
   tags: Tag[] | []
   rotationStatus: {
-    keyRotationEnabled: boolean
+    keyRotationEnabled?: boolean
     rotationPeriodInDays?: number
     nextRotationDate?: string
     onDemandRotationStartDate?: string
@@ -1491,6 +1498,10 @@ export interface KMSKeyAlias {
   aliasName: string
   aliasArn: string
   creationDate?: string
+}
+
+export interface KMSAlias extends KMSKeyAlias {
+  targetKeyId?: string | null
 }
 
 // --- API Explorer ---
